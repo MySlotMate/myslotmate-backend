@@ -102,3 +102,18 @@ func (c *ProfileController) ListHostConnectors(w http.ResponseWriter, r *http.Re
 	total, _ := c.connRepo.CountForHost(r.Context(), host.ID)
 	RespondSuccess(w, http.StatusOK, map[string]any{"items": list, "total": total})
 }
+
+// EnsureMyHost is POST /hosts/me/ensure: the caller's host row, created as a
+// free (draft) host the first time they open the host dashboard. Idempotent.
+func (c *ProfileController) EnsureMyHost(w http.ResponseWriter, r *http.Request) {
+	userID, ok := c.requireCaller(w, r)
+	if !ok {
+		return
+	}
+	host, err := c.hostService.EnsureHost(r.Context(), userID)
+	if err != nil {
+		RespondError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	RespondSuccess(w, http.StatusOK, host)
+}

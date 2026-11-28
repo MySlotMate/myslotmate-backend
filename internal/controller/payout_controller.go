@@ -100,24 +100,47 @@ func (c *PayoutController) RegisterRoutes(r chi.Router) {
 // an error if the caller is not authenticated or is not registered as a host.
 // This is the SINGLE source of truth for "which host is acting" on /payouts/*.
 // Body fields and URL params named host_id MUST be ignored — closes C1 / H5.
-func (c *PayoutController) resolveHostID(ctx context.Context) (uuid.UUID, error) {
+func (c *PayoutController) resolveHost(ctx context.Context) (*models.Host, error) {
 	uid, ok := ctx.Value(auth.ContextKeyUID).(string)
 	if !ok || uid == "" {
-		return uuid.Nil, errors.New("unauthenticated")
+		return nil, errors.New("unauthenticated")
 	}
 	user, err := c.userRepo.GetByAuthUID(ctx, uid)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("user lookup failed: %w", err)
+		return nil, fmt.Errorf("user lookup failed: %w", err)
 	}
 	if user == nil {
-		return uuid.Nil, errors.New("user not found")
+		return nil, errors.New("user not found")
 	}
 	host, err := c.hostRepo.GetByUserID(ctx, user.ID)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("host lookup failed: %w", err)
+		return nil, fmt.Errorf("host lookup failed: %w", err)
 	}
 	if host == nil {
-		return uuid.Nil, errors.New("caller is not a host")
+		return nil, errors.New("caller is not a host")
+	}
+	return host, nil
+}
+
+func (c *PayoutController) resolveHostID(ctx context.Context) (uuid.UUID, error) {
+	host, err := c.resolveHost(ctx)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return host.ID, nil
+}
+
+// resolveApprovedHostID is resolveHostID for the routes that move money out
+// (payout methods, withdrawals). A hosts row exists for free hosts and draft
+// applicants too; only an approved host may be paid. Reads stay open so the
+// free host's dashboard can still load. Matches Node's payout.service hostContext.
+func (c *PayoutController) resolveApprovedHostID(ctx context.Context) (uuid.UUID, error) {
+	host, err := c.resolveHost(ctx)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if host.ApplicationStatus != models.HostApplicationApproved {
+		return uuid.Nil, errors.New("earnings and payouts open once your host application is approved")
 	}
 	return host.ID, nil
 }
@@ -136,7 +159,7 @@ type AddPayoutMethodReq struct {
 }
 
 func (c *PayoutController) AddPayoutMethod(w http.ResponseWriter, r *http.Request) {
-	hostID, err := c.resolveHostID(r.Context())
+	hostID, err := c.resolveApprovedHostID(r.Context())
 	if err != nil {
 		RespondError(w, http.StatusForbidden, err.Error())
 		return
@@ -183,7 +206,7 @@ func (c *PayoutController) ListPayoutMethods(w http.ResponseWriter, r *http.Requ
 }
 
 func (c *PayoutController) SetPrimaryMethod(w http.ResponseWriter, r *http.Request) {
-	hostID, err := c.resolveHostID(r.Context())
+	hostID, err := c.resolveApprovedHostID(r.Context())
 	if err != nil {
 		RespondError(w, http.StatusForbidden, err.Error())
 		return
@@ -203,7 +226,7 @@ func (c *PayoutController) SetPrimaryMethod(w http.ResponseWriter, r *http.Reque
 }
 
 func (c *PayoutController) DeletePayoutMethod(w http.ResponseWriter, r *http.Request) {
-	hostID, err := c.resolveHostID(r.Context())
+	hostID, err := c.resolveApprovedHostID(r.Context())
 	if err != nil {
 		RespondError(w, http.StatusForbidden, err.Error())
 		return
@@ -232,7 +255,7 @@ type WithdrawalReq struct {
 }
 
 func (c *PayoutController) RequestWithdrawal(w http.ResponseWriter, r *http.Request) {
-	hostID, err := c.resolveHostID(r.Context())
+	hostID, err := c.resolveApprovedHostID(r.Context())
 	if err != nil {
 		RespondError(w, http.StatusForbidden, err.Error())
 		return
@@ -522,7 +545,7 @@ type CoHostWithdrawReq struct {
 }
 
 func (c *PayoutController) RequestCoHostWithdrawal(w http.ResponseWriter, r *http.Request) {
-	hostID, err := c.resolveHostID(r.Context())
+	hostID, err := c.resolveApprovedHostID(r.Context())
 	if err != nil {
 		RespondError(w, http.StatusForbidden, err.Error())
 		return

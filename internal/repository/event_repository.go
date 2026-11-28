@@ -62,6 +62,11 @@ func applyRecurrence(e *models.Event) {
 }
 
 type EventRepository interface {
+	// CountUpcomingLiveByHost counts the host's live events that still have a
+	// session to book, leaving out excludeID (the event being published).
+	CountUpcomingLiveByHost(ctx context.Context, hostID, excludeID uuid.UUID) (int, error)
+	// SessionSummaries fills LastSessionAt, Ended and BookedSeats on events.
+	SessionSummaries(ctx context.Context, events []*models.Event) error
 	Create(ctx context.Context, event *models.Event) error
 	Update(ctx context.Context, event *models.Event) error
 	Delete(ctx context.Context, id uuid.UUID) error
@@ -530,4 +535,61 @@ func nonNilStrings(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// nextOccurrenceSQL is when event e can next be booked; NULL means it has
+// ended. Same expression as the Node backend's NEXT_OCCURRENCE
+// (src/lib/feed-sql.ts): custom_dates are checked one by one because e.time
+// only holds the first date, and recurring events never end.
+const nextOccurrenceSQL = `coalesce(
+	(SELECT min(d::timestamptz) FROM unnest(e.custom_dates) d WHERE d::timestamptz > now()),
+	CASE WHEN e.time > now() THEN e.time END,
+	CASE WHEN e.is_recurring THEN now() END)`
+
+func (r *postgresEventRepository) CountUpcomingLiveByHost(ctx context.Context, hostID, excludeID uuid.UUID) (int, error) {
+	var n int
+	err := r.db.QueryRowContext(ctx, `SELECT count(*) FROM events e
+		WHERE e.host_id = $1 AND e.id <> $2 AND e.status = 'live' AND `+nextOccurrenceSQL+` IS NOT NULL`,
+		hostID, excludeID).Scan(&n)
+	return n, err
+}
+
+func (r *postgresEventRepository) SessionSummaries(ctx context.Context, events []*models.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+	ids := make([]uuid.UUID, len(events))
+	byID := make(map[uuid.UUID]*models.Event, len(events))
+	for i, e := range events {
+		ids[i] = e.ID
+		byID[e.ID] = e
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT e.id,
+		CASE WHEN e.is_recurring THEN NULL ELSE greatest(coalesce(e.end_time, e.time),
+			(SELECT max(d::timestamptz) FROM unnest(e.custom_dates) d)) END,
+		`+nextOccurrenceSQL+` IS NULL,
+		coalesce((SELECT max(s) FROM (SELECT sum(b.quantity) AS s FROM bookings b
+			WHERE b.event_id = e.id AND b.status IN ('pending', 'confirmed')
+			GROUP BY b.occurrence_date) x), 0)::int
+		FROM events e WHERE e.id = ANY($1)`, pq.Array(ids))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var last sql.NullTime
+		var ended bool
+		var booked int
+		if err := rows.Scan(&id, &last, &ended, &booked); err != nil {
+			return err
+		}
+		e := byID[id]
+		if last.Valid {
+			t := last.Time
+			e.LastSessionAt = &t
+		}
+		e.Ended, e.BookedSeats = &ended, &booked
+	}
+	return rows.Err()
 }

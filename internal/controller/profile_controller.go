@@ -60,6 +60,7 @@ func (c *ProfileController) RegisterHostRoutes(r chi.Router) {
 	r.Get("/{hostID}/events", c.ListPublicHostEvents)
 	r.With(auth.OptionalUser(c.firebaseAuth, c.jwtSecret)).Get("/{hostID}/albums", c.ListHostAlbums)
 	r.With(auth.RequireUser(c.firebaseAuth, c.jwtSecret)).Get("/me/connections", c.ListHostConnectors)
+	r.With(auth.RequireUser(c.firebaseAuth, c.jwtSecret)).Post("/me/ensure", c.EnsureMyHost)
 }
 
 // RegisterUserRoutes is called inside the /users route.

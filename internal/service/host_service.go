@@ -49,6 +49,8 @@ type HostService interface {
 
 	// Profile management
 	GetHostByUserID(ctx context.Context, userID uuid.UUID) (*models.Host, error)
+	// EnsureHost returns the user's host row, creating a free (draft) one if none exists.
+	EnsureHost(ctx context.Context, userID uuid.UUID) (*models.Host, error)
 	UpdateProfile(ctx context.Context, hostID uuid.UUID, req HostProfileUpdateRequest) (*models.Host, error)
 	// AdminUpdateProfile is the admin-dashboard edit path: same fields plus
 	// admin-only ones (city, phone, description, badges, government ID), and it
@@ -602,7 +604,10 @@ func (s *hostService) GetHostBySlugOrID(ctx context.Context, param string) (*mod
 	if err != nil {
 		return nil, err
 	}
-	if host == nil || host.ApplicationStatus != models.HostApplicationApproved {
+	// Any status resolves: free (unverified) hosts have public profiles too,
+	// since their free events are listed and link here. The UUID path above
+	// never filtered on status either.
+	if host == nil {
 		return nil, errors.New("host not found")
 	}
 	return host, nil

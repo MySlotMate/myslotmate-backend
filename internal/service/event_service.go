@@ -220,6 +220,7 @@ type eventService struct {
 	attendeeRepo   repository.AttendeeProfileRepository
 	dispatcher     *event.Dispatcher
 	bookingService BookingService
+	hostRepo       repository.HostRepository // the event owner's approval decides the free-host rules
 }
 
 var ErrInvalidEventMood = errors.New("invalid event mood")
@@ -242,6 +243,7 @@ func NewEventService(
 	apr repository.AttendeeProfileRepository,
 	d *event.Dispatcher,
 	bs BookingService,
+	hr repository.HostRepository,
 ) EventService {
 	return &eventService{
 		eventRepo:      er,
@@ -252,6 +254,7 @@ func NewEventService(
 		attendeeRepo:   apr,
 		dispatcher:     d,
 		bookingService: bs,
+		hostRepo:       hr,
 	}
 }
 
@@ -399,6 +402,19 @@ func (s *eventService) CreateEvent(ctx context.Context, hostID uuid.UUID, req Ev
 		return nil, err
 	}
 
+	if free, err := s.isFreeHost(ctx, hostID); err != nil {
+		return nil, err
+	} else if free {
+		if err := checkFreeHostEvent(nil, nil, newEvent, tierInputPrices(req.PriceTiers)); err != nil {
+			return nil, err
+		}
+		if status == models.EventStatusLive {
+			if err := s.checkFreeHostGoingLive(ctx, hostID, newEvent.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	if err := s.eventRepo.Create(ctx, newEvent); err != nil {
 		return nil, err
 	}
@@ -511,6 +527,7 @@ func (s *eventService) UpdateEvent(ctx context.Context, eventID uuid.UUID, hostI
 	if !HostCanManageEvent(ctx, s.eventRepo, evt, hostID) {
 		return nil, errors.New("unauthorized: you do not own this event")
 	}
+	before := *evt // for the free-host rules: only what this edit changes is checked
 
 	if req.Title != nil {
 		evt.Title = *req.Title
@@ -679,6 +696,23 @@ func (s *eventService) UpdateEvent(ctx context.Context, eventID uuid.UUID, hostI
 	applyPrivacyInvariants(evt)
 	if err := validatePrivacyConfig(evt); err != nil {
 		return nil, err
+	}
+
+	if free, err := s.isFreeHost(ctx, evt.HostID); err != nil {
+		return nil, err
+	} else if free {
+		current, err := s.tierRepo.ListByEventID(ctx, evt.ID)
+		if err != nil {
+			return nil, err
+		}
+		beforeTiers := tierModelPrices(current)
+		afterTiers := beforeTiers
+		if req.PriceTiers != nil {
+			afterTiers = tierInputPrices(req.PriceTiers)
+		}
+		if err := checkFreeHostEvent(&before, beforeTiers, evt, afterTiers); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := s.eventRepo.Update(ctx, evt); err != nil {
@@ -914,6 +948,9 @@ func (s *eventService) GetHostEvents(ctx context.Context, hostID uuid.UUID) ([]*
 	if err := s.attachTiersBatch(ctx, events); err != nil {
 		return nil, err
 	}
+	if err := s.eventRepo.SessionSummaries(ctx, events); err != nil {
+		return nil, err
+	}
 	return events, nil
 }
 
@@ -923,6 +960,9 @@ func (s *eventService) GetHostEventsFiltered(ctx context.Context, hostID uuid.UU
 		return nil, err
 	}
 	if err := s.attachTiersBatch(ctx, events); err != nil {
+		return nil, err
+	}
+	if err := s.eventRepo.SessionSummaries(ctx, events); err != nil {
 		return nil, err
 	}
 	return events, nil
@@ -1063,6 +1103,9 @@ func (s *eventService) PublishEvent(ctx context.Context, eventID uuid.UUID, host
 	if evt.Status != models.EventStatusDraft {
 		return evt, nil
 	}
+	if err := s.checkFreeHostGoingLive(ctx, evt.HostID, evt.ID); err != nil {
+		return nil, err
+	}
 	if err := s.eventRepo.UpdateStatus(ctx, eventID, models.EventStatusLive); err != nil {
 		return nil, err
 	}
@@ -1154,6 +1197,12 @@ func (s *eventService) ResumeEvent(ctx context.Context, eventID uuid.UUID, hostI
 	}
 	if !HostCanManageEvent(ctx, s.eventRepo, evt, hostID) {
 		return nil, errors.New("unauthorized")
+	}
+
+	if evt.Status != models.EventStatusLive {
+		if err := s.checkFreeHostGoingLive(ctx, evt.HostID, evt.ID); err != nil {
+			return nil, err
+		}
 	}
 
 	// Clear all pause state so the event returns to a normal live schedule.

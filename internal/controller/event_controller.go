@@ -448,6 +448,19 @@ func (c *EventController) CreateEvent(w http.ResponseWriter, r *http.Request) {
 		MonthlyPass:       req.MonthlyPass,
 	}
 
+	// Any signed-in user may host free events: their first event creates a
+	// free (draft) host row. Admins act as an existing host, so they skip this.
+	if !auth.IsAdminCaller(r) {
+		if uid, _ := r.Context().Value(auth.ContextKeyUID).(string); uid != "" && c.userRepo != nil && c.hostRepo != nil {
+			if user, uerr := c.userRepo.GetByAuthUID(r.Context(), uid); uerr == nil && user != nil {
+				if _, err := service.EnsureHost(r.Context(), c.userRepo, c.hostRepo, user.ID); err != nil {
+					RespondError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+			}
+		}
+	}
+
 	hostID, err := c.hostIDFor(r, req.HostID)
 	if err != nil {
 		RespondError(w, http.StatusForbidden, err.Error())
@@ -461,6 +474,10 @@ func (c *EventController) CreateEvent(w http.ResponseWriter, r *http.Request) {
 
 	evt, err := c.eventService.CreateEvent(r.Context(), hostID, svcReq)
 	if err != nil {
+		if errors.Is(err, service.ErrFreeHostLimit) {
+			RespondError(w, http.StatusForbidden, strings.TrimPrefix(err.Error(), service.ErrFreeHostLimit.Error()+": "))
+			return
+		}
 		if errors.Is(err, service.ErrInvalidEventMood) {
 			RespondError(w, http.StatusBadRequest, err.Error())
 			return
@@ -570,6 +587,10 @@ func (c *EventController) UpdateEvent(w http.ResponseWriter, r *http.Request) {
 		c.galleryNotifier.PhotosAdded(eventID, len(evt.GalleryURLs)-galleryBefore)
 	}
 	if err != nil {
+		if errors.Is(err, service.ErrFreeHostLimit) {
+			RespondError(w, http.StatusForbidden, strings.TrimPrefix(err.Error(), service.ErrFreeHostLimit.Error()+": "))
+			return
+		}
 		if errors.Is(err, service.ErrInvalidEventMood) {
 			RespondError(w, http.StatusBadRequest, err.Error())
 			return
@@ -966,6 +987,10 @@ func (c *EventController) PublishEvent(w http.ResponseWriter, r *http.Request) {
 
 	evt, err := c.eventService.PublishEvent(r.Context(), eventID, hostID)
 	if err != nil {
+		if errors.Is(err, service.ErrFreeHostLimit) {
+			RespondError(w, http.StatusForbidden, strings.TrimPrefix(err.Error(), service.ErrFreeHostLimit.Error()+": "))
+			return
+		}
 		RespondError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1056,6 +1081,10 @@ func (c *EventController) ResumeEvent(w http.ResponseWriter, r *http.Request) {
 
 	evt, err := c.eventService.ResumeEvent(r.Context(), eventID, hostID)
 	if err != nil {
+		if errors.Is(err, service.ErrFreeHostLimit) {
+			RespondError(w, http.StatusForbidden, strings.TrimPrefix(err.Error(), service.ErrFreeHostLimit.Error()+": "))
+			return
+		}
 		RespondError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

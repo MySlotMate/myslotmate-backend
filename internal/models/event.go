@@ -192,6 +192,14 @@ type Event struct {
 	// slice = single-price event driven by PriceCents.
 	PriceTiers []EventPriceTier `json:"price_tiers"`
 
+	// Host dashboard list only (see EventRepository.SessionSummaries).
+	// LastSessionAt is nil for recurring events (they never end); Ended means
+	// no session is left to book; BookedSeats is the most seats booked in any
+	// one session (pending + confirmed), to compare with Capacity.
+	LastSessionAt *time.Time `json:"last_session_at,omitempty"`
+	Ended         *bool      `json:"ended,omitempty"`
+	BookedSeats   *int       `json:"booked_seats,omitempty"`
+
 	CreatedAt time.Time `db:"created_at" json:"created_at"`
 	UpdatedAt time.Time `db:"updated_at" json:"updated_at"`
 }

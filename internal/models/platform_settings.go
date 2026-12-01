@@ -46,8 +46,10 @@ type BookingFeeConfig struct {
 const MaxBookingFeeCents = 100000
 
 // FeeCents is the guest fee for a booking with this ticket total. Free
-// bookings pay nothing; a percentage floors (integer division). The Node
-// backend and both clients mirror this exactly.
+// bookings pay nothing; a percentage floors to whole rupees, so the guest never
+// sees paise (₹489.90 → ₹489). Flooring, not rounding, keeps an older client's
+// estimate ≥ the charge, so its wallet top-up is never short. The Node backend
+// and both clients mirror this exactly.
 func (c BookingFeeConfig) FeeCents(ticketTotalCents int64) int64 {
 	if ticketTotalCents <= 0 {
 		return 0
@@ -56,7 +58,7 @@ func (c BookingFeeConfig) FeeCents(ticketTotalCents int64) int64 {
 		if c.Percentage <= 0 {
 			return 0
 		}
-		return ticketTotalCents * int64(c.Percentage) / 100
+		return ticketTotalCents * int64(c.Percentage) / 10000 * 100
 	}
 	if c.AmountCents <= 0 {
 		return 0

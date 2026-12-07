@@ -138,3 +138,17 @@ func TestKeptBoostCommission(t *testing.T) {
 		t.Errorf("free booking keeps %d, want 0", got)
 	}
 }
+
+func TestBoostUnsoldMinimumIsTenForEveryPrice(t *testing.T) {
+	if BoostMinUnsold != 10 {
+		t.Fatalf("BoostMinUnsold = %d, want 10", BoostMinUnsold)
+	}
+	if got := boostUnsoldProblem(9); got != "A Boost needs at least 10 unsold tickets (9 left)." {
+		t.Fatalf("9 unsold: got %q", got)
+	}
+	for _, n := range []int{10, 11, 50} {
+		if got := boostUnsoldProblem(n); got != "" {
+			t.Fatalf("%d unsold: got %q, want no problem", n, got)
+		}
+	}
+}

@@ -26,12 +26,10 @@ import (
 
 // Request guardrails (PRD §3.2).
 const (
-	BoostMinDaysAhead      = 10
-	BoostMinUnsold         = 20
-	BoostMinUnsoldUnder500 = 50
-	boostCheapPriceCents   = 50000 // ₹500
-	boostGoalMax           = 200
-	boostAudienceMax       = 500
+	BoostMinDaysAhead = 10
+	BoostMinUnsold    = 10 // whatever the ticket price
+	boostGoalMax      = 200
+	boostAudienceMax  = 500
 )
 
 // BoostAllowsRefundPolicy reports whether an event with this refund policy
@@ -245,6 +243,16 @@ type BoostRequest struct {
 	BudgetUntil      string `json:"budget_until"` // YYYY-MM-DD, included
 }
 
+// boostUnsoldProblem says why an event with this many unsold tickets on its
+// upcoming dates can't be boosted, or "". The minimum is the same for every
+// ticket price.
+func boostUnsoldProblem(unsold int) string {
+	if unsold < BoostMinUnsold {
+		return fmt.Sprintf("A Boost needs at least %d unsold tickets (%d left).", BoostMinUnsold, unsold)
+	}
+	return ""
+}
+
 // eligibility returns the first reason the event can't be boosted, or "".
 // byAdmin keeps only what a Boost can't run without (paid tickets, a
 // published event, the refund policy, an upcoming date) and drops the rest:
@@ -287,18 +295,8 @@ func (s *BoostService) eligibility(ctx context.Context, h *models.Host, evt *mod
 	if next.Sub(now) < BoostMinDaysAhead*24*time.Hour {
 		return fmt.Sprintf("The next date is less than %d days away.", BoostMinDaysAhead), nil
 	}
-	allCheap := true
-	for _, t := range types {
-		if t.PriceCents >= boostCheapPriceCents {
-			allCheap = false
-		}
-	}
-	need := BoostMinUnsold
-	if allCheap {
-		need = BoostMinUnsoldUnder500
-	}
-	if unsold < need {
-		return fmt.Sprintf("A Boost needs at least %d unsold tickets (%d left).", need, unsold), nil
+	if problem := boostUnsoldProblem(unsold); problem != "" {
+		return problem, nil
 	}
 	acc, err := s.repo.HostAccess(ctx, h.ID)
 	if err != nil {

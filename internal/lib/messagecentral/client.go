@@ -66,6 +66,9 @@ func (c *mcClient) isMock() bool {
 	return c.customerID == "" || c.customerID == "mock"
 }
 
+// IsMock reports developer mock mode (no customer id configured).
+func (c *mcClient) IsMock() bool { return c.isMock() }
+
 // getToken returns a cached auth token or fetches a new one from Message Central.
 func (c *mcClient) getToken(ctx context.Context) (string, error) {
 	c.mu.RLock()

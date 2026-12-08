@@ -47,6 +47,9 @@ type UserService interface {
 	VerifyPhoneOTP(ctx context.Context, userID uuid.UUID, otp string) error
 	SendLoginOTP(ctx context.Context, phone string) (string, error)
 	VerifyLoginOTP(ctx context.Context, phone, sessionID, otp string, profile LoginProfile) (*models.User, string, string, error)
+	// Email login (no phone needed): see email_login.go.
+	SendEmailLoginOTP(ctx context.Context, email string) (string, error)
+	VerifyEmailLoginOTP(ctx context.Context, email, sessionID, otp string, profile LoginProfile) (*models.User, string, string, error)
 	GetAttendeeProfile(ctx context.Context, userID uuid.UUID) (*models.AttendeeProfile, error)
 	UpsertAttendeeProfile(ctx context.Context, p *models.AttendeeProfile) (*models.AttendeeProfile, error)
 }
@@ -232,7 +235,7 @@ func (s *userService) SignUp(ctx context.Context, req SignUpRequest) (*models.Us
 		return nil, err
 	}
 	if existing != nil {
-		if !strings.HasPrefix(existing.AuthUID, placeholderAuthUIDPrefix) {
+		if !isPlaceholderAuthUID(existing.AuthUID) {
 			return nil, errors.New("user already exists")
 		}
 		if err := s.repo.SetAuthUID(ctx, existing.ID, req.AuthUID); err != nil {
@@ -310,7 +313,7 @@ func (s *userService) GetSignupPrefill(ctx context.Context, email string) (*mode
 	if err != nil || user == nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(user.AuthUID, placeholderAuthUIDPrefix) {
+	if !isPlaceholderAuthUID(user.AuthUID) {
 		return nil, nil
 	}
 	return user, nil

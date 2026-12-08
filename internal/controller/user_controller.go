@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"myslotmate-backend/internal/auth"
+	"myslotmate-backend/internal/lib/ratelimit"
 	"myslotmate-backend/internal/models"
 	"myslotmate-backend/internal/service"
 
@@ -46,6 +48,8 @@ func (c *UserController) RegisterRoutes(r chi.Router) {
 	r.Post("/auth/otp/verify", c.VerifyPhoneOTP)
 	r.Post("/auth/otp/login/send", c.SendLoginOTP)
 	r.Post("/auth/otp/login/verify", c.VerifyLoginOTP)
+	r.Post("/auth/otp/email/send", c.SendEmailLoginOTP)
+	r.Post("/auth/otp/email/verify", c.VerifyEmailLoginOTP)
 	r.Route("/users", func(r chi.Router) {
 		// Signup prefill is the one /users route that identifies the caller by
 		// their verified token rather than a URL parameter — it must not become
@@ -704,6 +708,78 @@ func (c *UserController) VerifyLoginOTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	RespondSuccess(w, http.StatusOK, map[string]interface{}{
+		"user":                  user,
+		"token":                 token,
+		"firebase_custom_token": firebaseCustomToken,
+	})
+}
+
+// Email login (sign in or sign up with an email and a one-time code; no phone
+// needed). Throttled per client IP, and per email on verify, so a 6-digit code
+// can't be guessed and nobody's inbox can be flooded.
+var (
+	emailOTPSendLimiter   = ratelimit.NewKeyedLimiter(5, 5)
+	emailOTPVerifyLimiter = ratelimit.NewKeyedLimiter(10, 10)
+)
+
+type SendEmailLoginOTPRequest struct {
+	Email string `json:"email"`
+}
+
+type VerifyEmailLoginOTPRequest struct {
+	Email     string `json:"email"`
+	SessionID string `json:"session_id"`
+	OTP       string `json:"otp"`
+	Name      string `json:"name,omitempty"`
+}
+
+// SendEmailLoginOTP handles POST /auth/otp/email/send.
+func (c *UserController) SendEmailLoginOTP(w http.ResponseWriter, r *http.Request) {
+	var req SendEmailLoginOTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		RespondError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	if strings.TrimSpace(req.Email) == "" {
+		RespondError(w, http.StatusBadRequest, "Email is required")
+		return
+	}
+	if !emailOTPSendLimiter.Allow(clientIP(r)) || !emailOTPSendLimiter.Allow("email:"+strings.ToLower(strings.TrimSpace(req.Email))) {
+		RespondError(w, http.StatusTooManyRequests, "Too many attempts. Please wait a minute and try again.")
+		return
+	}
+	sessionID, err := c.userService.SendEmailLoginOTP(r.Context(), req.Email)
+	if err != nil {
+		RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	RespondSuccess(w, http.StatusOK, map[string]string{
+		"session_id": sessionID,
+		"message":    "Code sent to your email",
+	})
+}
+
+// VerifyEmailLoginOTP handles POST /auth/otp/email/verify.
+func (c *UserController) VerifyEmailLoginOTP(w http.ResponseWriter, r *http.Request) {
+	var req VerifyEmailLoginOTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		RespondError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	if req.Email == "" || req.SessionID == "" || req.OTP == "" {
+		RespondError(w, http.StatusBadRequest, "email, session_id, and otp are required")
+		return
+	}
+	if !emailOTPVerifyLimiter.Allow(clientIP(r)) || !emailOTPVerifyLimiter.Allow("email:"+strings.ToLower(strings.TrimSpace(req.Email))) {
+		RespondError(w, http.StatusTooManyRequests, "Too many attempts. Please wait a minute and try again.")
+		return
+	}
+	user, token, firebaseCustomToken, err := c.userService.VerifyEmailLoginOTP(r.Context(), req.Email, req.SessionID, req.OTP, service.LoginProfile{Name: req.Name})
+	if err != nil {
+		RespondError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
 	RespondSuccess(w, http.StatusOK, map[string]interface{}{
 		"user":                  user,
 		"token":                 token,

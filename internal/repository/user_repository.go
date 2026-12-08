@@ -28,6 +28,8 @@ type UserRepository interface {
 	SetPhoneVerified(ctx context.Context, id uuid.UUID) error
 	// FillEmail sets the email only when the user has none yet.
 	FillEmail(ctx context.Context, id uuid.UUID, email string) error
+	// SetVerifiedPhone stores a phone the user just proved they hold (OTP).
+	SetVerifiedPhone(ctx context.Context, id uuid.UUID, phone string) error
 }
 
 // postgresUserRepository is the concrete implementation
@@ -56,6 +58,13 @@ func (r *postgresUserRepository) FillEmail(ctx context.Context, id uuid.UUID, em
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE users SET email = $2, updated_at = NOW() WHERE id = $1 AND (email IS NULL OR email = '')`,
 		id, email)
+	return err
+}
+
+func (r *postgresUserRepository) SetVerifiedPhone(ctx context.Context, id uuid.UUID, phone string) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE users SET phn_number = $2, is_phone_verified = true, phone_verified_at = NOW(), updated_at = NOW() WHERE id = $1`,
+		id, phone)
 	return err
 }
 

@@ -2,10 +2,13 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"myslotmate-backend/internal/auth"
+	"myslotmate-backend/internal/lib/ratelimit"
 	"myslotmate-backend/internal/models"
 	"myslotmate-backend/internal/service"
 
@@ -46,6 +49,8 @@ func (c *UserController) RegisterRoutes(r chi.Router) {
 	r.Post("/auth/otp/verify", c.VerifyPhoneOTP)
 	r.Post("/auth/otp/login/send", c.SendLoginOTP)
 	r.Post("/auth/otp/login/verify", c.VerifyLoginOTP)
+	r.Post("/auth/otp/email/send", c.SendEmailLoginOTP)
+	r.Post("/auth/otp/email/verify", c.VerifyEmailLoginOTP)
 	r.Route("/users", func(r chi.Router) {
 		// Signup prefill is the one /users route that identifies the caller by
 		// their verified token rather than a URL parameter — it must not become
@@ -54,6 +59,11 @@ func (c *UserController) RegisterRoutes(r chi.Router) {
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireUser(c.firebaseAuth, c.jwtSecret))
 			r.Get("/signup-prefill", c.GetSignupPrefill)
+			// Add a second way to log in (verified with a one-time code).
+			r.Post("/me/email/send", c.SendAddEmailOTP)
+			r.Post("/me/email/verify", c.VerifyAddEmailOTP)
+			r.Post("/me/phone/send", c.SendAddPhoneOTP)
+			r.Post("/me/phone/verify", c.VerifyAddPhoneOTP)
 		})
 
 		r.Get("/me", c.GetProfile)
@@ -709,4 +719,186 @@ func (c *UserController) VerifyLoginOTP(w http.ResponseWriter, r *http.Request) 
 		"token":                 token,
 		"firebase_custom_token": firebaseCustomToken,
 	})
+}
+
+// Email login (sign in or sign up with an email and a one-time code; no phone
+// needed). Throttled per client IP, and per email on verify, so a 6-digit code
+// can't be guessed and nobody's inbox can be flooded.
+var (
+	emailOTPSendLimiter   = ratelimit.NewKeyedLimiter(5, 5)
+	emailOTPVerifyLimiter = ratelimit.NewKeyedLimiter(10, 10)
+)
+
+type SendEmailLoginOTPRequest struct {
+	Email string `json:"email"`
+}
+
+type VerifyEmailLoginOTPRequest struct {
+	Email     string `json:"email"`
+	SessionID string `json:"session_id"`
+	OTP       string `json:"otp"`
+	Name      string `json:"name,omitempty"`
+}
+
+// SendEmailLoginOTP handles POST /auth/otp/email/send.
+func (c *UserController) SendEmailLoginOTP(w http.ResponseWriter, r *http.Request) {
+	var req SendEmailLoginOTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		RespondError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	if strings.TrimSpace(req.Email) == "" {
+		RespondError(w, http.StatusBadRequest, "Email is required")
+		return
+	}
+	if !emailOTPSendLimiter.Allow(clientIP(r)) || !emailOTPSendLimiter.Allow("email:"+strings.ToLower(strings.TrimSpace(req.Email))) {
+		RespondError(w, http.StatusTooManyRequests, "Too many attempts. Please wait a minute and try again.")
+		return
+	}
+	sessionID, err := c.userService.SendEmailLoginOTP(r.Context(), req.Email)
+	if err != nil {
+		RespondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	RespondSuccess(w, http.StatusOK, map[string]string{
+		"session_id": sessionID,
+		"message":    "Code sent to your email",
+	})
+}
+
+// VerifyEmailLoginOTP handles POST /auth/otp/email/verify.
+func (c *UserController) VerifyEmailLoginOTP(w http.ResponseWriter, r *http.Request) {
+	var req VerifyEmailLoginOTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		RespondError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	if req.Email == "" || req.SessionID == "" || req.OTP == "" {
+		RespondError(w, http.StatusBadRequest, "email, session_id, and otp are required")
+		return
+	}
+	if !emailOTPVerifyLimiter.Allow(clientIP(r)) || !emailOTPVerifyLimiter.Allow("email:"+strings.ToLower(strings.TrimSpace(req.Email))) {
+		RespondError(w, http.StatusTooManyRequests, "Too many attempts. Please wait a minute and try again.")
+		return
+	}
+	user, token, firebaseCustomToken, err := c.userService.VerifyEmailLoginOTP(r.Context(), req.Email, req.SessionID, req.OTP, service.LoginProfile{Name: req.Name})
+	if err != nil {
+		RespondError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	RespondSuccess(w, http.StatusOK, map[string]interface{}{
+		"user":                  user,
+		"token":                 token,
+		"firebase_custom_token": firebaseCustomToken,
+	})
+}
+
+// ── Verified add-email / add-phone (signed in) ─────────────────────────────
+
+type AddContactSendRequest struct {
+	Email string `json:"email,omitempty"`
+	Phone string `json:"phone,omitempty"`
+}
+
+type AddContactVerifyRequest struct {
+	Email     string `json:"email,omitempty"`
+	Phone     string `json:"phone,omitempty"`
+	SessionID string `json:"session_id"`
+	OTP       string `json:"otp"`
+}
+
+// callerID resolves the signed-in user from the verified token.
+func (c *UserController) callerID(r *http.Request) (uuid.UUID, bool) {
+	uid, _ := r.Context().Value(auth.ContextKeyUID).(string)
+	if uid == "" {
+		return uuid.Nil, false
+	}
+	user, err := c.userService.GetByAuthUID(r.Context(), uid)
+	if err != nil || user == nil {
+		return uuid.Nil, false
+	}
+	return user.ID, true
+}
+
+// respondContactErr maps service errors: 409 when another account holds the
+// email/phone, 400 otherwise.
+func respondContactErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrContactTaken) {
+		RespondError(w, http.StatusConflict, err.Error())
+		return
+	}
+	RespondError(w, http.StatusBadRequest, err.Error())
+}
+
+func (c *UserController) addContact(w http.ResponseWriter, r *http.Request, verify bool, kind string) {
+	userID, ok := c.callerID(r)
+	if !ok {
+		RespondError(w, http.StatusUnauthorized, "sign in to do that")
+		return
+	}
+	limiter := emailOTPSendLimiter
+	if verify {
+		limiter = emailOTPVerifyLimiter
+	}
+	if !limiter.Allow(clientIP(r)) || !limiter.Allow("user:"+userID.String()) {
+		RespondError(w, http.StatusTooManyRequests, "Too many attempts. Please wait a minute and try again.")
+		return
+	}
+	if !verify {
+		var req AddContactSendRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			RespondError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		var sessionID string
+		var err error
+		if kind == "email" {
+			sessionID, err = c.userService.SendAddEmailOTP(r.Context(), userID, req.Email)
+		} else {
+			sessionID, err = c.userService.SendAddPhoneOTP(r.Context(), userID, req.Phone)
+		}
+		if err != nil {
+			respondContactErr(w, err)
+			return
+		}
+		RespondSuccess(w, http.StatusOK, map[string]string{"session_id": sessionID, "message": "Code sent"})
+		return
+	}
+	var req AddContactVerifyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		RespondError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	var user *models.User
+	var err error
+	if kind == "email" {
+		user, err = c.userService.VerifyAddEmailOTP(r.Context(), userID, req.Email, req.SessionID, req.OTP)
+	} else {
+		user, err = c.userService.VerifyAddPhoneOTP(r.Context(), userID, req.Phone, req.SessionID, req.OTP)
+	}
+	if err != nil {
+		respondContactErr(w, err)
+		return
+	}
+	RespondSuccess(w, http.StatusOK, user)
+}
+
+// SendAddEmailOTP handles POST /users/me/email/send.
+func (c *UserController) SendAddEmailOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, false, "email")
+}
+
+// VerifyAddEmailOTP handles POST /users/me/email/verify.
+func (c *UserController) VerifyAddEmailOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, true, "email")
+}
+
+// SendAddPhoneOTP handles POST /users/me/phone/send.
+func (c *UserController) SendAddPhoneOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, false, "phone")
+}
+
+// VerifyAddPhoneOTP handles POST /users/me/phone/verify.
+func (c *UserController) VerifyAddPhoneOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, true, "phone")
 }

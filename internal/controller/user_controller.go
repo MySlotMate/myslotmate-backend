@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,6 +59,11 @@ func (c *UserController) RegisterRoutes(r chi.Router) {
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireUser(c.firebaseAuth, c.jwtSecret))
 			r.Get("/signup-prefill", c.GetSignupPrefill)
+			// Add a second way to log in (verified with a one-time code).
+			r.Post("/me/email/send", c.SendAddEmailOTP)
+			r.Post("/me/email/verify", c.VerifyAddEmailOTP)
+			r.Post("/me/phone/send", c.SendAddPhoneOTP)
+			r.Post("/me/phone/verify", c.VerifyAddPhoneOTP)
 		})
 
 		r.Get("/me", c.GetProfile)
@@ -785,4 +791,114 @@ func (c *UserController) VerifyEmailLoginOTP(w http.ResponseWriter, r *http.Requ
 		"token":                 token,
 		"firebase_custom_token": firebaseCustomToken,
 	})
+}
+
+// ── Verified add-email / add-phone (signed in) ─────────────────────────────
+
+type AddContactSendRequest struct {
+	Email string `json:"email,omitempty"`
+	Phone string `json:"phone,omitempty"`
+}
+
+type AddContactVerifyRequest struct {
+	Email     string `json:"email,omitempty"`
+	Phone     string `json:"phone,omitempty"`
+	SessionID string `json:"session_id"`
+	OTP       string `json:"otp"`
+}
+
+// callerID resolves the signed-in user from the verified token.
+func (c *UserController) callerID(r *http.Request) (uuid.UUID, bool) {
+	uid, _ := r.Context().Value(auth.ContextKeyUID).(string)
+	if uid == "" {
+		return uuid.Nil, false
+	}
+	user, err := c.userService.GetByAuthUID(r.Context(), uid)
+	if err != nil || user == nil {
+		return uuid.Nil, false
+	}
+	return user.ID, true
+}
+
+// respondContactErr maps service errors: 409 when another account holds the
+// email/phone, 400 otherwise.
+func respondContactErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, service.ErrContactTaken) {
+		RespondError(w, http.StatusConflict, err.Error())
+		return
+	}
+	RespondError(w, http.StatusBadRequest, err.Error())
+}
+
+func (c *UserController) addContact(w http.ResponseWriter, r *http.Request, verify bool, kind string) {
+	userID, ok := c.callerID(r)
+	if !ok {
+		RespondError(w, http.StatusUnauthorized, "sign in to do that")
+		return
+	}
+	limiter := emailOTPSendLimiter
+	if verify {
+		limiter = emailOTPVerifyLimiter
+	}
+	if !limiter.Allow(clientIP(r)) || !limiter.Allow("user:"+userID.String()) {
+		RespondError(w, http.StatusTooManyRequests, "Too many attempts. Please wait a minute and try again.")
+		return
+	}
+	if !verify {
+		var req AddContactSendRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			RespondError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		var sessionID string
+		var err error
+		if kind == "email" {
+			sessionID, err = c.userService.SendAddEmailOTP(r.Context(), userID, req.Email)
+		} else {
+			sessionID, err = c.userService.SendAddPhoneOTP(r.Context(), userID, req.Phone)
+		}
+		if err != nil {
+			respondContactErr(w, err)
+			return
+		}
+		RespondSuccess(w, http.StatusOK, map[string]string{"session_id": sessionID, "message": "Code sent"})
+		return
+	}
+	var req AddContactVerifyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		RespondError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	var user *models.User
+	var err error
+	if kind == "email" {
+		user, err = c.userService.VerifyAddEmailOTP(r.Context(), userID, req.Email, req.SessionID, req.OTP)
+	} else {
+		user, err = c.userService.VerifyAddPhoneOTP(r.Context(), userID, req.Phone, req.SessionID, req.OTP)
+	}
+	if err != nil {
+		respondContactErr(w, err)
+		return
+	}
+	RespondSuccess(w, http.StatusOK, user)
+}
+
+// SendAddEmailOTP handles POST /users/me/email/send.
+func (c *UserController) SendAddEmailOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, false, "email")
+}
+
+// VerifyAddEmailOTP handles POST /users/me/email/verify.
+func (c *UserController) VerifyAddEmailOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, true, "email")
+}
+
+// SendAddPhoneOTP handles POST /users/me/phone/send.
+func (c *UserController) SendAddPhoneOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, false, "phone")
+}
+
+// VerifyAddPhoneOTP handles POST /users/me/phone/verify.
+func (c *UserController) VerifyAddPhoneOTP(w http.ResponseWriter, r *http.Request) {
+	c.addContact(w, r, true, "phone")
 }

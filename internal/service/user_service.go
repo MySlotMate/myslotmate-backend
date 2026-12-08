@@ -50,6 +50,11 @@ type UserService interface {
 	// Email login (no phone needed): see email_login.go.
 	SendEmailLoginOTP(ctx context.Context, email string) (string, error)
 	VerifyEmailLoginOTP(ctx context.Context, email, sessionID, otp string, profile LoginProfile) (*models.User, string, string, error)
+	// Verified add-email / add-phone for a signed-in user: see contact_link.go.
+	SendAddEmailOTP(ctx context.Context, userID uuid.UUID, email string) (string, error)
+	VerifyAddEmailOTP(ctx context.Context, userID uuid.UUID, email, sessionID, otp string) (*models.User, error)
+	SendAddPhoneOTP(ctx context.Context, userID uuid.UUID, phone string) (string, error)
+	VerifyAddPhoneOTP(ctx context.Context, userID uuid.UUID, phone, sessionID, otp string) (*models.User, error)
 	GetAttendeeProfile(ctx context.Context, userID uuid.UUID) (*models.AttendeeProfile, error)
 	UpsertAttendeeProfile(ctx context.Context, p *models.AttendeeProfile) (*models.AttendeeProfile, error)
 }
@@ -1004,10 +1009,9 @@ func (s *userService) GetByAuthUID(ctx context.Context, authUID string) (*models
 }
 
 // LoginProfile is optional sign-up info sent with the login OTP — the
-// marketing-page guest checkout collects name and email up front. It only
-// fills gaps: a new user is created with it, and an existing user gets just
-// the fields still empty (a placeholder name, a missing email). Nothing an
-// account already has is overwritten.
+// marketing-page guest checkout collects name and email up front. Only the
+// name is used (a new user's name, or an existing placeholder name). The email
+// is ignored: it is unverified, so it is never saved (see contact_link.go).
 type LoginProfile struct {
 	Name  string
 	Email string
@@ -1033,21 +1037,8 @@ func (s *userService) SendLoginOTP(ctx context.Context, phone string) (string, e
 	return sealOTPSession(s.jwtSecret, verificationID, phone), nil
 }
 
-// freeEmail returns the normalized email when no account uses it yet, else "".
-// A taken email is dropped rather than failing the login.
-func (s *userService) freeEmail(ctx context.Context, email string) string {
-	email = strings.ToLower(strings.TrimSpace(email))
-	if email == "" || !strings.Contains(email, "@") {
-		return ""
-	}
-	if taken, err := s.repo.ExistsByEmail(ctx, email); err != nil || taken {
-		return ""
-	}
-	return email
-}
-
-// fillProfileGaps replaces the "Guest User" placeholder name and sets an email
-// where none exists. Best effort: a failure never blocks the login.
+// fillProfileGaps replaces the "Guest User" placeholder name. Best effort: a
+// failure never blocks the login.
 func (s *userService) fillProfileGaps(ctx context.Context, user *models.User, profile LoginProfile) {
 	if name := strings.TrimSpace(profile.Name); name != "" && (user.Name == "" || user.Name == "Guest User") {
 		user.Name = name
@@ -1056,15 +1047,9 @@ func (s *userService) fillProfileGaps(ctx context.Context, user *models.User, pr
 			fmt.Printf("[LOGIN] could not set name for %s: %v\n", user.ID, err)
 		}
 	}
-	if user.Email == "" {
-		if email := s.freeEmail(ctx, profile.Email); email != "" {
-			if err := s.repo.FillEmail(ctx, user.ID, email); err != nil {
-				fmt.Printf("[LOGIN] could not set email for %s: %v\n", user.ID, err)
-			} else {
-				user.Email = email
-			}
-		}
-	}
+	// The email typed alongside a phone login is NOT saved: nothing proves the
+	// person owns it, and email/Google login would then open this account for
+	// whoever does. Emails are added only through the verified add-email flow.
 }
 
 // VerifyLoginOTP verifies OTP and returns signed token, Firebase Custom Token, and user profile
@@ -1107,7 +1092,6 @@ func (s *userService) VerifyLoginOTP(ctx context.Context, phone string, sessionI
 			AuthUID:         placeholderAuthUIDPrefix + phone,
 			Name:            name,
 			PhnNumber:       phone,
-			Email:           s.freeEmail(ctx, profile.Email),
 			IsVerified:      false,
 			IsPhoneVerified: true,
 			CreatedAt:       time.Now(),

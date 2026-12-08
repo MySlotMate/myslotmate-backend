@@ -3,6 +3,8 @@ package service
 import (
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestEmailOTPSession(t *testing.T) {
@@ -43,5 +45,27 @@ func TestLoginEmail(t *testing.T) {
 	}
 	if !isPlaceholderAuthUID("email:a@b.co") || !isPlaceholderAuthUID("phone:+919999999999") || isPlaceholderAuthUID("firebaseUID") {
 		t.Error("isPlaceholderAuthUID")
+	}
+}
+
+func TestAddEmailSessionIsBoundToUserAndPurpose(t *testing.T) {
+	now := time.Now()
+	u1, u2 := uuid.New(), uuid.New()
+	sid, err := sealCodeSession("secret", addEmailSubject(u1, "a@b.co"), "123456", now.Add(emailOTPTTL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !openCodeSession("secret", sid, addEmailSubject(u1, "a@b.co"), "123456", now) {
+		t.Fatal("own session rejected")
+	}
+	if openCodeSession("secret", sid, addEmailSubject(u2, "a@b.co"), "123456", now) {
+		t.Error("another user's session accepted")
+	}
+	if openEmailOTPSession("secret", sid, "a@b.co", "123456", now) {
+		t.Error("add-email session accepted as a login")
+	}
+	login, _ := sealEmailOTPSession("secret", "a@b.co", "123456", now.Add(emailOTPTTL))
+	if openCodeSession("secret", login, addEmailSubject(u1, "a@b.co"), "123456", now) {
+		t.Error("login session accepted as add-email")
 	}
 }

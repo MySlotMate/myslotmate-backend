@@ -60,11 +60,16 @@ func loginEmail(raw string) (string, bool) {
 	return email, true
 }
 
-func emailOTPMAC(secret, email, expiry, nonce, code string) string {
+// codeSessionMAC signs a mailed/texted code for one purpose and subject, e.g.
+// subject "email-login|<email>" or "add-email|<userID>|<email>", so a session
+// issued for one never opens another.
+func codeSessionMAC(secret, subject, expiry, nonce, code string) string {
 	m := hmac.New(sha256.New, []byte(secret))
-	m.Write([]byte("email-login|" + email + "|" + expiry + "|" + nonce + "|" + code))
+	m.Write([]byte(subject + "|" + expiry + "|" + nonce + "|" + code))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
+
+func emailLoginSubject(email string) string { return "email-login|" + email }
 
 func randomDigits(n int) (string, error) {
 	var b strings.Builder
@@ -81,18 +86,26 @@ func randomDigits(n int) (string, error) {
 // sealEmailOTPSession returns the client-facing session id for code mailed to
 // email (already normalized), valid until expiry.
 func sealEmailOTPSession(secret, email, code string, expiry time.Time) (string, error) {
+	return sealCodeSession(secret, emailLoginSubject(email), code, expiry)
+}
+
+func sealCodeSession(secret, subject, code string, expiry time.Time) (string, error) {
 	nonceBytes := make([]byte, 12)
 	if _, err := rand.Read(nonceBytes); err != nil {
 		return "", err
 	}
 	exp := strconv.FormatInt(expiry.Unix(), 10)
 	nonce := base64.RawURLEncoding.EncodeToString(nonceBytes)
-	return exp + "." + nonce + "." + emailOTPMAC(secret, email, exp, nonce, code), nil
+	return exp + "." + nonce + "." + codeSessionMAC(secret, subject, exp, nonce, code), nil
 }
 
 // openEmailOTPSession reports whether code is the one mailed to email for this
 // session, and the session has not expired.
 func openEmailOTPSession(secret, sessionID, email, code string, now time.Time) bool {
+	return openCodeSession(secret, sessionID, emailLoginSubject(email), code, now)
+}
+
+func openCodeSession(secret, sessionID, subject, code string, now time.Time) bool {
 	parts := strings.Split(sessionID, ".")
 	if len(parts) != 3 || secret == "" {
 		return false
@@ -101,7 +114,7 @@ func openEmailOTPSession(secret, sessionID, email, code string, now time.Time) b
 	if err != nil || now.After(time.Unix(expUnix, 0)) {
 		return false
 	}
-	want := emailOTPMAC(secret, email, parts[0], parts[1], code)
+	want := codeSessionMAC(secret, subject, parts[0], parts[1], code)
 	return hmac.Equal([]byte(parts[2]), []byte(want))
 }
 
@@ -132,26 +145,8 @@ func (s *userService) SendEmailLoginOTP(ctx context.Context, rawEmail string) (s
 		return "", err
 	}
 
-	subject := fmt.Sprintf("%s is your Myslotmate code", code)
-	body := fmt.Sprintf(`<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111">
-<p>Use this code to log in to Myslotmate:</p>
-<p style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:24px 0">%s</p>
-<p>It expires in 10 minutes. If you didn't ask for it, you can ignore this email.</p>
-</div>`, code)
-
-	var sendErr error
-	if s.notifService == nil {
-		sendErr = errors.New("email is not configured")
-	} else {
-		sendErr = s.notifService.SendCustomEmail(ctx, email, subject, body)
-	}
-	if sendErr != nil {
-		if s.devOTP() {
-			fmt.Printf("[EMAIL OTP DEV] could not mail the code (%v). Code for %s: %s\n", sendErr, email, code)
-			return sessionID, nil
-		}
-		fmt.Printf("[EMAIL OTP] send to %s failed: %v\n", email, sendErr)
-		return "", errors.New("could not send the code, please try again")
+	if err := s.mailCode(ctx, email, code, "log in to Myslotmate"); err != nil {
+		return "", err
 	}
 	return sessionID, nil
 }
@@ -209,4 +204,31 @@ func (s *userService) VerifyEmailLoginOTP(ctx context.Context, rawEmail, session
 		}
 	}
 	return user, token, firebaseCustomToken, nil
+}
+
+// mailCode emails a one-time code. When mail can't be sent and OTPs run in
+// mock mode, the code is printed to the log instead (local development).
+func (s *userService) mailCode(ctx context.Context, email, code, purpose string) error {
+	subject := fmt.Sprintf("%s is your Myslotmate code", code)
+	body := fmt.Sprintf(`<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#111">
+<p>Use this code to %s:</p>
+<p style="font-size:32px;font-weight:bold;letter-spacing:8px;margin:24px 0">%s</p>
+<p>It expires in 10 minutes. If you didn't ask for it, you can ignore this email.</p>
+</div>`, purpose, code)
+
+	var sendErr error
+	if s.notifService == nil {
+		sendErr = errors.New("email is not configured")
+	} else {
+		sendErr = s.notifService.SendCustomEmail(ctx, email, subject, body)
+	}
+	if sendErr != nil {
+		if s.devOTP() {
+			fmt.Printf("[EMAIL OTP DEV] could not mail the code (%v). Code for %s: %s\n", sendErr, email, code)
+			return nil
+		}
+		fmt.Printf("[EMAIL OTP] send to %s failed: %v\n", email, sendErr)
+		return errors.New("could not send the code, please try again")
+	}
+	return nil
 }

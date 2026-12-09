@@ -115,6 +115,16 @@ func activityItems(rows []repository.ActivityRow) []ActivityItem {
 				continue
 			}
 			title, body = "A creative to approve", fmt.Sprintf("The team made a creative for %s. Approve it or ask for changes.", t)
+		case "boost:creative_approved":
+			// The host's own approval is their action; only show the team
+			// recording one they gave outside the site.
+			if r.ActorKind != "admin" {
+				continue
+			}
+			title, body = "Creative approved", fmt.Sprintf("The team noted your approval of a creative for %s.", t)
+			if v := str("note"); v != "" {
+				body += " " + v
+			}
 		case "boost:creative_in_use":
 			title, body = "Creative in the ads", fmt.Sprintf("One of your creatives for %s is now running.", t)
 		case "boost:creative_needs_changes":

@@ -565,3 +565,37 @@ func TestDBCreativesZip(t *testing.T) {
 		t.Fatalf("download_url = %q", list[0].Files[0].DownloadURL)
 	}
 }
+
+// The team can record a host's approval given outside the site, with a note,
+// and then run the creative.
+func TestAdminRecordsHostApproval(t *testing.T) {
+	f := boostDB(t)
+	ctx := context.Background()
+	id := f.acceptedBudgetBoost(t, f.eventID, f.hostID, time.Now().Add(24*time.Hour))
+	cr := &models.BoostCreative{ID: uuid.New(), BoostID: id, Type: "reel", Files: []models.StoredFile{{Key: "k", Name: "a.mp4", MimeType: "video/mp4", Size: 1}},
+		Channels: []string{"instagram"}, UploadedByKind: "admin", UploadedBy: "admin", Status: models.CreativeAwaitingApproval, CreatedAt: time.Now()}
+	if err := f.svc.repo.CreateCreative(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.AdminCreativeStatus(ctx, "admin", id, cr.ID, models.CreativeInUse, ""); err == nil {
+		t.Fatal("in use before approval should be refused")
+	}
+	if _, err := f.svc.AdminCreativeStatus(ctx, "admin", id, cr.ID, models.CreativeApproved, " "); err == nil {
+		t.Fatal("approval without a note should be refused")
+	}
+	c, err := f.svc.AdminCreativeStatus(ctx, "admin", id, cr.ID, models.CreativeApproved, "Approved on WhatsApp")
+	if err != nil || c.Status != models.CreativeApproved {
+		t.Fatalf("approve = %+v, %v", c, err)
+	}
+	if c, err = f.svc.AdminCreativeStatus(ctx, "admin", id, cr.ID, models.CreativeInUse, ""); err != nil || c.Status != models.CreativeInUse {
+		t.Fatalf("in use = %+v, %v", c, err)
+	}
+	host := &models.BoostCreative{ID: uuid.New(), BoostID: id, Type: "post", Files: []models.StoredFile{}, Channels: []string{},
+		UploadedByKind: "host", UploadedBy: f.hostID.String(), Status: models.CreativeSubmitted, CreatedAt: time.Now()}
+	if err := f.svc.repo.CreateCreative(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.AdminCreativeStatus(ctx, "admin", id, host.ID, models.CreativeApproved, "x"); err == nil {
+		t.Fatal("a host's own creative is never 'approved by host'")
+	}
+}

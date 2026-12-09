@@ -1615,10 +1615,18 @@ func (s *BoostService) AdminCreativeStatus(ctx context.Context, admin string, bo
 			return nil
 		case c.UploadedByKind == "admin" && status == models.CreativeInUse && c.Status == models.CreativeApproved:
 			return nil
+		// The host approved the team's creative outside the site (a call,
+		// WhatsApp): record it here, with how they approved, so it can run.
+		case c.UploadedByKind == "admin" && status == models.CreativeApproved &&
+			(c.Status == models.CreativeAwaitingApproval || c.Status == models.CreativeChangesRequested):
+			if n == nil {
+				return boostErr(http.StatusBadRequest, "note_required", "Say how the host approved it (call, WhatsApp, email).")
+			}
+			return nil
 		case c.UploadedByKind == "admin" && status == models.CreativeInUse:
 			return boostErr(http.StatusConflict, "not_approved", "The host has to approve the team's creative first.")
 		}
-		return boostErr(http.StatusBadRequest, "invalid_status", "Set in_use, needs_changes or not_used (the last two on the host's creatives).")
+		return boostErr(http.StatusBadRequest, "invalid_status", "Set in_use, needs_changes or not_used on the host's creatives; approved or in_use on the team's.")
 	}
 	c, err := s.creativeMove(ctx, b.ID, creativeID, "admin", admin, status, n, check)
 	if err == nil && status == models.CreativeNeedsChanges {

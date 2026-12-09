@@ -2,15 +2,81 @@ package notification
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"html"
 	"mime"
 	"mime/multipart"
 	"myslotmate-backend/internal/config"
+	"net"
 	"net/smtp"
 	"net/textproto"
+	"strconv"
+	"time"
 )
+
+// smtpTimeout bounds a whole send. Without it a blocked port (Render free
+// instances block 25/465/587) hangs the caller until the proxy gives up.
+const smtpTimeout = 15 * time.Second
+
+// from is the sender address: SMTP_FROM, else the login user.
+func (s *EmailService) from() string {
+	if s.cfg.From != "" {
+		return s.cfg.From
+	}
+	return s.cfg.User
+}
+
+// send delivers msg over SMTP with a deadline. Ports 465/2465 use implicit
+// TLS; any other port upgrades with STARTTLS when offered.
+func (s *EmailService) send(to string, msg []byte) error {
+	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
+	dialer := &net.Dialer{Timeout: smtpTimeout}
+	var conn net.Conn
+	var err error
+	if s.cfg.Port == 465 || s.cfg.Port == 2465 {
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: s.cfg.Host})
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
+	}
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+
+	c, err := smtp.NewClient(conn, s.cfg.Host)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: s.cfg.Host}); err != nil {
+			return err
+		}
+	}
+	if err := c.Auth(smtp.PlainAuth("", s.cfg.User, s.cfg.Password, s.cfg.Host)); err != nil {
+		return err
+	}
+	if err := c.Mail(s.from()); err != nil {
+		return err
+	}
+	if err := c.Rcpt(to); err != nil {
+		return err
+	}
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(msg); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return c.Quit()
+}
 
 // EmailService handles sending emails via SMTP
 type EmailService struct {
@@ -32,17 +98,11 @@ func (s *EmailService) SendEmail(to, subject, htmlBody string) error {
 
 	// Create email content
 	header := fmt.Sprintf("From: %s <%s>\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=\"UTF-8\"\r\n\r\n",
-		s.cfg.FromName, s.cfg.User, to, subject)
+		s.cfg.FromName, s.from(), to, subject)
 
 	body := header + htmlBody
 
-	// SMTP server address
-	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
-
-	// Send email
-	auth := smtp.PlainAuth("", s.cfg.User, s.cfg.Password, s.cfg.Host)
-	err := smtp.SendMail(addr, auth, s.cfg.User, []string{to}, []byte(body))
-	if err != nil {
+	if err := s.send(to, []byte(body)); err != nil {
 		return fmt.Errorf("failed to send email: %w", err)
 	}
 
@@ -65,13 +125,11 @@ func (s *EmailService) SendEmailWithAttachments(to, subject, htmlBody string, fi
 	if s.cfg.Host == "" || s.cfg.User == "" || s.cfg.Password == "" {
 		return fmt.Errorf("SMTP configuration incomplete")
 	}
-	msg, err := buildMultipartEmail(fmt.Sprintf("%s <%s>", s.cfg.FromName, s.cfg.User), to, subject, htmlBody, files)
+	msg, err := buildMultipartEmail(fmt.Sprintf("%s <%s>", s.cfg.FromName, s.from()), to, subject, htmlBody, files)
 	if err != nil {
 		return err
 	}
-	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
-	auth := smtp.PlainAuth("", s.cfg.User, s.cfg.Password, s.cfg.Host)
-	if err := smtp.SendMail(addr, auth, s.cfg.User, []string{to}, msg); err != nil {
+	if err := s.send(to, msg); err != nil {
 		return fmt.Errorf("failed to send email: %w", err)
 	}
 	return nil

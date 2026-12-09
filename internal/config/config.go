@@ -39,6 +39,9 @@ type SMTPConfig struct {
 	User     string
 	Password string
 	FromName string // Sender name (e.g., "MySlotMate")
+	// From is the sender address. Empty means User (fine for Gmail; providers
+	// like Resend log in with a fixed user name and send from a verified address).
+	From string
 }
 
 // DatabaseConfig holds PostgreSQL connection settings.
@@ -245,6 +248,7 @@ func Load() (*Config, error) {
 			User:     getEnv("SMTP_USER", ""),
 			Password: getEnv("SMTP_PASSWORD", ""),
 			FromName: getEnv("SMTP_FROM_NAME", "MySlotMate"),
+			From:     getEnv("SMTP_FROM", ""),
 		},
 		Gemini: GeminiConfig{
 			APIKey:             getEnv("GEMINI_API_KEY", ""),

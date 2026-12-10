@@ -128,6 +128,7 @@ func main() {
 	ledgerRepo := repository.NewTransactionLedgerRepository(dbConn)
 	blogRepo := repository.NewBlogRepository(dbConn)
 	marketingPageRepo := repository.NewMarketingPageRepository(dbConn)
+	attributionRepo := repository.NewAttributionRepository(dbConn)
 	experienceTemplateRepo := repository.NewExperienceTemplateRepository(dbConn)
 	eventPriceTierRepo := repository.NewEventPriceTierRepository(dbConn)
 	attendeeProfileRepo := repository.NewAttendeeProfileRepository(dbConn)
@@ -251,7 +252,8 @@ func main() {
 		WithGalleryNotifier(controller.NewGalleryNotifier(dbConn, notifService, cfg.FrontendBaseURL)).
 		WithAttention(repository.NewAttentionRepository(dbConn))
 	bookingController := controller.NewBookingController(bookingService).
-		WithAuth(userRepo, hostRepo, eventRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
+		WithAuth(userRepo, hostRepo, eventRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail).
+		WithAttribution(attributionRepo)
 	passController := controller.NewPassController(passService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret)
 	couponController := controller.NewCouponController(couponRepo, bookingService, eventRepo, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
 	joinRequestController := controller.NewJoinRequestController(joinRequestService, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
@@ -298,7 +300,7 @@ func main() {
 	)
 	adminDashboardController := controller.NewAdminDashboardController(adminDirectoryRepo, cfg.AdminAuth.JWTSecret)
 	blogController := controller.NewBlogController(blogRepo, userRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
-	marketingPageController := controller.NewMarketingPageController(marketingPageRepo, eventRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
+	marketingPageController := controller.NewMarketingPageController(marketingPageRepo, eventRepo, attributionRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
 	experienceTemplateController := controller.NewExperienceTemplateController(experienceTemplateRepo)
 
 	// Billing core: fee invoices and credit notes. PDFs are archived to S3 when

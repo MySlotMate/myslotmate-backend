@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
@@ -27,6 +28,14 @@ type BookingController struct {
 	firebaseAuth *fbauth.Client
 	jwtSecret    string
 	adminEmail   string
+	// Optional: saves the ad (UTM) tags a booking came with.
+	attribution repository.AttributionRepository
+}
+
+// WithAttribution turns on saving the UTM tags sent with a booking.
+func (c *BookingController) WithAttribution(a repository.AttributionRepository) *BookingController {
+	c.attribution = a
+	return c
 }
 
 func NewBookingController(s service.BookingService) *BookingController {
@@ -226,6 +235,8 @@ type CreateBookingRequest struct {
 	// CouponCode is an optional comp code that waives the booking to free.
 	Passkey    string `json:"passkey,omitempty"`
 	CouponCode string `json:"coupon_code,omitempty"`
+	// UTM is the ad tags of the link the guest arrived from (web only).
+	UTM *repository.UTM `json:"utm,omitempty"`
 }
 
 func (c *BookingController) CreateBooking(w http.ResponseWriter, r *http.Request) {
@@ -301,6 +312,13 @@ func (c *BookingController) CreateBooking(w http.ResponseWriter, r *http.Request
 			RespondError(w, http.StatusInternalServerError, err.Error())
 		}
 		return
+	}
+
+	// Best-effort: the booking is already made, so a failed save is only logged.
+	if c.attribution != nil && req.UTM != nil && req.UTM.Clean() {
+		if aerr := c.attribution.Save(r.Context(), booking.ID, *req.UTM); aerr != nil {
+			log.Printf("booking %s: save attribution: %v", booking.ID, aerr)
+		}
 	}
 
 	RespondSuccess(w, http.StatusCreated, booking)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"myslotmate-backend/internal/auth"
 	"myslotmate-backend/internal/lib/slug"
@@ -30,6 +31,9 @@ var reservedRootSlugs = map[string]bool{
 	"profile": true, "saved-experiences": true, "signup": true, "support": true,
 	"wallet": true, "assets": true, "icon": true, "apple-icon": true,
 	"login": true, "logout": true, "search": true, "terms": true,
+	// Not a website route: GET /marketing-pages/attribution (the ad report)
+	// would shadow a page's public fetch under this slug.
+	"attribution": true,
 }
 
 // MarketingPageController serves admin-edited landing pages (/{slug} on the
@@ -38,13 +42,14 @@ var reservedRootSlugs = map[string]bool{
 type MarketingPageController struct {
 	pageRepo     repository.MarketingPageRepository
 	eventRepo    repository.EventRepository
+	attribution  repository.AttributionRepository
 	firebaseAuth *fbauth.Client
 	adminEmail   string
 	jwtSecret    string
 }
 
-func NewMarketingPageController(pr repository.MarketingPageRepository, er repository.EventRepository, fa *fbauth.Client, adminEmail, jwtSecret string) *MarketingPageController {
-	return &MarketingPageController{pageRepo: pr, eventRepo: er, firebaseAuth: fa, adminEmail: adminEmail, jwtSecret: jwtSecret}
+func NewMarketingPageController(pr repository.MarketingPageRepository, er repository.EventRepository, ar repository.AttributionRepository, fa *fbauth.Client, adminEmail, jwtSecret string) *MarketingPageController {
+	return &MarketingPageController{pageRepo: pr, eventRepo: er, attribution: ar, firebaseAuth: fa, adminEmail: adminEmail, jwtSecret: jwtSecret}
 }
 
 func (c *MarketingPageController) RegisterRoutes(r chi.Router) {
@@ -52,6 +57,7 @@ func (c *MarketingPageController) RegisterRoutes(r chi.Router) {
 		// Full admins and the restricted marketing login (auth.RoleMarketing).
 		adminMW := auth.OrStaff(c.jwtSecret, auth.RequireAdmin(c.firebaseAuth, c.adminEmail, c.jwtSecret))
 		r.With(adminMW).Get("/admin", c.List)
+		r.With(adminMW).Get("/attribution", c.Attribution)
 		r.With(adminMW).Post("/", c.Create)
 		r.With(adminMW).Put("/{pageID}", c.Update)
 		r.With(adminMW).Delete("/{pageID}", c.Delete)
@@ -153,6 +159,42 @@ func (c *MarketingPageController) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	RespondSuccess(w, http.StatusOK, pages)
+}
+
+// Attribution reports bookings by the ad (UTM tags) they came from.
+// Optional from/to are IST calendar days (YYYY-MM-DD), both included.
+func (c *MarketingPageController) Attribution(w http.ResponseWriter, r *http.Request) {
+	ist := time.FixedZone("IST", 5*3600+1800)
+	day := func(name string) (*time.Time, bool) {
+		v := r.URL.Query().Get(name)
+		if v == "" {
+			return nil, true
+		}
+		t, err := time.ParseInLocation("2006-01-02", v, ist)
+		if err != nil {
+			RespondError(w, http.StatusBadRequest, "Invalid "+name+"; expected YYYY-MM-DD")
+			return nil, false
+		}
+		return &t, true
+	}
+	from, ok := day("from")
+	if !ok {
+		return
+	}
+	to, ok := day("to")
+	if !ok {
+		return
+	}
+	if to != nil {
+		end := to.AddDate(0, 0, 1)
+		to = &end
+	}
+	rows, err := c.attribution.Report(r.Context(), from, to)
+	if err != nil {
+		RespondError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	RespondSuccess(w, http.StatusOK, rows)
 }
 
 func (c *MarketingPageController) loadPage(w http.ResponseWriter, r *http.Request) *models.MarketingPage {

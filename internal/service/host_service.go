@@ -898,14 +898,14 @@ func (s *hostService) ApproveApplication(ctx context.Context, hostID uuid.UUID, 
 	}
 
 	now := time.Now()
-	host.ApplicationStatus = models.HostApplicationApproved
-	host.ApprovedAt = &now
-	host.IsIdentityVerified = true
 	if asCommunity {
 		host.HostType = models.HostTypeCommunity
 		host.IsProfessional = false
 	}
-	applyApprovedTier(host)
+	applyApprovedTier(host) // before ApprovedAt is set: first approval only
+	host.ApplicationStatus = models.HostApplicationApproved
+	host.ApprovedAt = &now
+	host.IsIdentityVerified = true
 
 	if err := s.hostRepo.Update(ctx, host); err != nil {
 		return nil, err
@@ -970,9 +970,9 @@ func (s *hostService) SetApplicationStatus(ctx context.Context, hostID uuid.UUID
 	host.ApplicationStatus = status
 	switch status {
 	case models.HostApplicationApproved:
+		applyApprovedTier(host) // before ApprovedAt is set: first approval only
 		host.ApprovedAt = &now
 		host.IsIdentityVerified = true
-		applyApprovedTier(host)
 	case models.HostApplicationRejected:
 		host.RejectedAt = &now
 	}
@@ -1227,7 +1227,14 @@ func (s *hostService) GetEarningsBreakdown(ctx context.Context, hostID uuid.UUID
 // professional (1:1 sessions etc.). A community approval never clears an
 // is_professional an admin set by hand. There is no host_tier column;
 // is_professional is the tier.
+//
+// Only the first approval does this (ApprovedAt still nil). After that the
+// admin's Host type switch owns is_professional, so moving a host back
+// through review and re-approving never undoes it.
 func applyApprovedTier(h *models.Host) {
+	if h.ApprovedAt != nil {
+		return
+	}
 	if h.HostType == models.HostTypeProfessional {
 		h.IsProfessional = true
 	}

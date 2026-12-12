@@ -111,6 +111,20 @@ const (
 	EventMoodFitness     EventMood = "fitness"
 	EventMoodFamily      EventMood = "family"
 
+	// 1:1 session categories. The website's session picker sends these, so a
+	// session keeps its own category (Career, Tech...) instead of being folded
+	// into an experience mood.
+	EventMoodCareer      EventMood = "career"
+	EventMoodTutoring    EventMood = "tutoring"
+	EventMoodLanguages   EventMood = "languages"
+	EventMoodMusic       EventMood = "music"
+	EventMoodCoaching    EventMood = "coaching"
+	EventMoodMindfulness EventMood = "mindfulness"
+	EventMoodDesign      EventMood = "design"
+	EventMoodTech        EventMood = "tech"
+	EventMoodBusiness    EventMood = "business"
+	EventMoodCooking     EventMood = "cooking"
+
 	// Legacy DB/API aliases kept for backward compatibility.
 	EventMoodAdventureLegacy    EventMood = "adventure"
 	EventMoodChillLegacy        EventMood = "chill"
@@ -132,6 +146,16 @@ var canonicalEventMoodValues = []string{
 	string(EventMoodFashion),
 	string(EventMoodFitness),
 	string(EventMoodFamily),
+	string(EventMoodCareer),
+	string(EventMoodTutoring),
+	string(EventMoodLanguages),
+	string(EventMoodMusic),
+	string(EventMoodCoaching),
+	string(EventMoodMindfulness),
+	string(EventMoodDesign),
+	string(EventMoodTech),
+	string(EventMoodBusiness),
+	string(EventMoodCooking),
 }
 
 // NormalizeEventMood converts both legacy and frontend mood labels into the
@@ -167,6 +191,26 @@ func NormalizeEventMood(mood *EventMood) (*EventMood, error) {
 		canonical = EventMoodFitness
 	case string(EventMoodFamily):
 		canonical = EventMoodFamily
+	case string(EventMoodCareer), "mentorship":
+		canonical = EventMoodCareer
+	case string(EventMoodTutoring):
+		canonical = EventMoodTutoring
+	case string(EventMoodLanguages), "language":
+		canonical = EventMoodLanguages
+	case string(EventMoodMusic):
+		canonical = EventMoodMusic
+	case string(EventMoodCoaching):
+		canonical = EventMoodCoaching
+	case string(EventMoodMindfulness):
+		canonical = EventMoodMindfulness
+	case string(EventMoodDesign):
+		canonical = EventMoodDesign
+	case string(EventMoodTech), "coding":
+		canonical = EventMoodTech
+	case string(EventMoodBusiness), "finance":
+		canonical = EventMoodBusiness
+	case string(EventMoodCooking):
+		canonical = EventMoodCooking
 	default:
 		return nil, fmt.Errorf(
 			"invalid event mood: %q (allowed: %s)",

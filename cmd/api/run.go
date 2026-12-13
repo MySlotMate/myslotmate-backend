@@ -129,6 +129,8 @@ func main() {
 	blogRepo := repository.NewBlogRepository(dbConn)
 	marketingPageRepo := repository.NewMarketingPageRepository(dbConn)
 	attributionRepo := repository.NewAttributionRepository(dbConn)
+	// Promoter links: off until PROMOTERS_ENABLED=true (global switch).
+	promoterService := service.NewPromoterService(dbConn, userRepo, os.Getenv("PROMOTERS_ENABLED") == "true")
 	experienceTemplateRepo := repository.NewExperienceTemplateRepository(dbConn)
 	eventPriceTierRepo := repository.NewEventPriceTierRepository(dbConn)
 	attendeeProfileRepo := repository.NewAttendeeProfileRepository(dbConn)
@@ -253,7 +255,8 @@ func main() {
 		WithAttention(repository.NewAttentionRepository(dbConn))
 	bookingController := controller.NewBookingController(bookingService).
 		WithAuth(userRepo, hostRepo, eventRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail).
-		WithAttribution(attributionRepo)
+		WithAttribution(attributionRepo).
+		WithPromoters(promoterService)
 	passController := controller.NewPassController(passService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret)
 	couponController := controller.NewCouponController(couponRepo, bookingService, eventRepo, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
 	joinRequestController := controller.NewJoinRequestController(joinRequestService, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
@@ -275,6 +278,8 @@ func main() {
 		newBoostMailer(cfg), cfg.AdminEmail, cfg.FrontendBaseURL)
 	go boostService.RunAutoEnd(ctx, 15*time.Minute)
 	boostController := controller.NewBoostController(boostService, userRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
+	promoterController := controller.NewPromoterController(promoterService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
+	hostController.WithHostRoutes(promoterController)
 	hostController.WithHostRoutes(boostController).WithPremium(boostService.IsPremium)
 	webhookController := controller.NewWebhookController(payoutService, userService, payoutProvider, paymentProvider).WithBoost(boostService)
 	supportController := controller.NewSupportController(supportService, uploadService)
@@ -376,6 +381,7 @@ func main() {
 		ragDocCtrl,
 		billingController,
 		boostController,
+		promoterController,
 	)
 
 	srv := &http.Server{

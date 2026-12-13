@@ -30,6 +30,14 @@ type BookingController struct {
 	adminEmail   string
 	// Optional: saves the ad (UTM) tags a booking came with.
 	attribution repository.AttributionRepository
+	// Optional: saves the promoter a booking came from (promoter links).
+	promoters *service.PromoterService
+}
+
+// WithPromoters turns on saving promoter commission for bookings.
+func (c *BookingController) WithPromoters(p *service.PromoterService) *BookingController {
+	c.promoters = p
+	return c
 }
 
 // WithAttribution turns on saving the UTM tags sent with a booking.
@@ -237,6 +245,9 @@ type CreateBookingRequest struct {
 	CouponCode string `json:"coupon_code,omitempty"`
 	// UTM is the ad tags of the link the guest arrived from (web only).
 	UTM *repository.UTM `json:"utm,omitempty"`
+	// PromoterRef is the code of the promoter link the guest last opened
+	// (web only). A promoter code used as CouponCode wins over it.
+	PromoterRef string `json:"promoter_ref,omitempty"`
 }
 
 func (c *BookingController) CreateBooking(w http.ResponseWriter, r *http.Request) {
@@ -318,6 +329,11 @@ func (c *BookingController) CreateBooking(w http.ResponseWriter, r *http.Request
 	if c.attribution != nil && req.UTM != nil && req.UTM.Clean() {
 		if aerr := c.attribution.Save(r.Context(), booking.ID, *req.UTM); aerr != nil {
 			log.Printf("booking %s: save attribution: %v", booking.ID, aerr)
+		}
+	}
+	if c.promoters != nil {
+		if perr := c.promoters.Attribute(r.Context(), booking, req.PromoterRef); perr != nil {
+			log.Printf("booking %s: save promoter commission: %v", booking.ID, perr)
 		}
 	}
 

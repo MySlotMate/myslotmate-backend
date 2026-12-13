@@ -90,7 +90,7 @@ func (r *postgresCouponRepository) Update(ctx context.Context, c *models.Coupon)
 		UPDATE coupons SET
 			event_id = $1, code = $2, max_redemptions = $3, per_user_limit = $4,
 			valid_from = $5, valid_until = $6, is_active = $7, updated_at = now()
-		WHERE id = $8 AND host_id = $9
+		WHERE id = $8 AND host_id = $9 AND promoter_id IS NULL
 	`
 	_, err := r.db.ExecContext(ctx, query,
 		c.EventID, c.Code, c.MaxRedemptions, c.PerUserLimit, c.ValidFrom, c.ValidUntil, c.IsActive, c.ID, c.HostID,
@@ -99,7 +99,7 @@ func (r *postgresCouponRepository) Update(ctx context.Context, c *models.Coupon)
 }
 
 func (r *postgresCouponRepository) Delete(ctx context.Context, id, hostID uuid.UUID) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM coupons WHERE id = $1 AND host_id = $2`, id, hostID)
+	_, err := r.db.ExecContext(ctx, `DELETE FROM coupons WHERE id = $1 AND host_id = $2 AND promoter_id IS NULL`, id, hostID)
 	return err
 }
 

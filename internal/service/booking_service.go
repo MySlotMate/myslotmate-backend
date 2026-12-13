@@ -323,7 +323,9 @@ func (s *bookingService) CreateBooking(ctx context.Context, userID uuid.UUID, re
 				candidate = strings.TrimSpace(req.Passkey)
 			}
 			if candidate != "" {
-				if c, verr := s.validateCoupon(ctx, evt, userID, candidate); verr == nil {
+				// A promoter's code is posted publicly, so it never opens a
+				// private event; the host shares the passkey separately.
+				if c, verr := s.validateCoupon(ctx, evt, userID, candidate); verr == nil && !s.isPromoterCoupon(ctx, c.ID) {
 					gateCoupon = c
 					unlocked = true
 				}
@@ -851,6 +853,20 @@ func passkeyMatches(evt *models.Event, provided string) bool {
 	}
 	want := strings.TrimSpace(*evt.AccessPasskey)
 	return want != "" && strings.EqualFold(strings.TrimSpace(provided), want)
+}
+
+// isPromoterCoupon reports whether a coupon is a promoter's linked code. Its
+// own query, so a database without the promoter_links migration reads false
+// instead of breaking checkout.
+func (s *bookingService) isPromoterCoupon(ctx context.Context, couponID uuid.UUID) bool {
+	if s.db == nil {
+		return false
+	}
+	var is bool
+	if err := s.db.QueryRowContext(ctx, `SELECT promoter_id IS NOT NULL FROM coupons WHERE id = $1`, couponID).Scan(&is); err != nil {
+		return false
+	}
+	return is
 }
 
 // validateCoupon resolves and validates a comp code for this event+user WITHOUT

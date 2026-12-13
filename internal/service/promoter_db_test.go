@@ -294,3 +294,19 @@ func isConflict(err error) bool {
 	var pe *PromoterError
 	return errors.As(err, &pe) && pe.Status == http.StatusConflict
 }
+
+// A promoter's code is posted publicly, so it must never open a private event.
+func TestPromoterCodeIsNotAnAccessCode(t *testing.T) {
+	f := promoterDB(t)
+	_, hostID, _ := f.host(t, time.Now().Add(72*time.Hour))
+	p, _, _ := f.promoter(t, hostID, PromoterPercent, 10, nil)
+	plain := uuid.New()
+	mustExec(t, f.db, `INSERT INTO coupons (id, host_id, code, grants_free) VALUES ($1, $2, $3, false)`, plain, hostID, "PLAIN"+plain.String()[:6])
+	bs := &bookingService{db: f.db}
+	if !bs.isPromoterCoupon(context.Background(), *f.couponOf(t, p)) {
+		t.Error("promoter code not recognised")
+	}
+	if bs.isPromoterCoupon(context.Background(), plain) {
+		t.Error("plain host code treated as a promoter code")
+	}
+}

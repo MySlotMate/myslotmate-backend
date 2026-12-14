@@ -73,7 +73,7 @@ func TestDiscountOrNil(t *testing.T) {
 }
 
 func TestFirstClickOncePerHour(t *testing.T) {
-	s := NewPromoterService(nil, nil, true)
+	s := NewPromoterService(nil, nil)
 	now := time.Now()
 	if !s.firstClick("1.2.3.4|RIYA", now) {
 		t.Fatal("first click should count")

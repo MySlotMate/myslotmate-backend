@@ -129,8 +129,8 @@ func main() {
 	blogRepo := repository.NewBlogRepository(dbConn)
 	marketingPageRepo := repository.NewMarketingPageRepository(dbConn)
 	attributionRepo := repository.NewAttributionRepository(dbConn)
-	// Promoter links: off until PROMOTERS_ENABLED=true (global switch).
-	promoterService := service.NewPromoterService(dbConn, userRepo, os.Getenv("PROMOTERS_ENABLED") == "true")
+	// Promoter links: switched on by the admin (platform_settings "promoters").
+	promoterService := service.NewPromoterService(dbConn, userRepo)
 	experienceTemplateRepo := repository.NewExperienceTemplateRepository(dbConn)
 	eventPriceTierRepo := repository.NewEventPriceTierRepository(dbConn)
 	attendeeProfileRepo := repository.NewAttendeeProfileRepository(dbConn)

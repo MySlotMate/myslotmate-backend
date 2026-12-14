@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -98,20 +99,79 @@ func (e *PromoterError) Error() string { return e.Msg }
 
 func promoterErr(status int, msg string) error { return &PromoterError{Status: status, Msg: msg} }
 
+// PromoterSettingsKey is the platform_settings row the admin turns the
+// feature on with: {"enabled": true, "host_ids": [...]}. An empty host_ids
+// means every host; a list limits it to those hosts (the pilot).
+const PromoterSettingsKey = "promoters"
+
+type PromoterSettings struct {
+	Enabled bool        `json:"enabled"`
+	HostIDs []uuid.UUID `json:"host_ids"`
+}
+
+// ForHost reports whether hostID may use promoters.
+func (p PromoterSettings) ForHost(hostID uuid.UUID) bool {
+	if !p.Enabled {
+		return false
+	}
+	if len(p.HostIDs) == 0 {
+		return true
+	}
+	for _, id := range p.HostIDs {
+		if id == hostID {
+			return true
+		}
+	}
+	return false
+}
+
 type PromoterService struct {
-	db      *sql.DB
-	users   repository.UserRepository
-	enabled bool
+	db    *sql.DB
+	users repository.UserRepository
+
+	setMu     sync.Mutex
+	settings  PromoterSettings
+	settingAt time.Time
 
 	clickMu   sync.Mutex
 	clickSeen map[string]time.Time
 }
 
-func NewPromoterService(db *sql.DB, users repository.UserRepository, enabled bool) *PromoterService {
-	return &PromoterService{db: db, users: users, enabled: enabled, clickSeen: map[string]time.Time{}}
+func NewPromoterService(db *sql.DB, users repository.UserRepository) *PromoterService {
+	return &PromoterService{db: db, users: users, clickSeen: map[string]time.Time{}}
 }
 
-func (s *PromoterService) Enabled() bool { return s != nil && s.enabled }
+// Settings is the admin's switch, re-read at most every 30 seconds. Missing
+// or unreadable means off.
+func (s *PromoterService) Settings(ctx context.Context) PromoterSettings {
+	if s == nil || s.db == nil {
+		return PromoterSettings{}
+	}
+	s.setMu.Lock()
+	defer s.setMu.Unlock()
+	if time.Since(s.settingAt) < 30*time.Second {
+		return s.settings
+	}
+	var raw []byte
+	var next PromoterSettings
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM platform_settings WHERE key = $1`, PromoterSettingsKey).Scan(&raw)
+	if err == nil {
+		_ = json.Unmarshal(raw, &next)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return s.settings // keep the last good value through a blip
+	}
+	s.settings, s.settingAt = next, time.Now()
+	return next
+}
+
+// Enabled reports whether the feature is on at all.
+func (s *PromoterService) Enabled(ctx context.Context) bool { return s.Settings(ctx).Enabled }
+
+// HostEnabled reports whether this host may use promoters.
+func (s *PromoterService) HostEnabled(ctx context.Context, hostID uuid.UUID) bool {
+	return s.Settings(ctx).ForHost(hostID)
+}
 
 type promoterMatch struct {
 	id, hostID, userID uuid.UUID
@@ -124,7 +184,7 @@ type promoterMatch struct {
 // ref; a ref that isn't this host's, or doesn't cover this event, is ignored.
 // Best-effort: the caller only logs an error, the booking stands.
 func (s *PromoterService) Attribute(ctx context.Context, b *models.Booking, ref string) error {
-	if !s.Enabled() || b == nil || b.TicketCents == nil || *b.TicketCents <= 0 ||
+	if !s.Enabled(ctx) || b == nil || b.TicketCents == nil || *b.TicketCents <= 0 ||
 		b.HostPayoutCents == nil || *b.HostPayoutCents <= 0 {
 		return nil
 	}
@@ -165,6 +225,9 @@ func (s *PromoterService) Attribute(ctx context.Context, b *models.Booking, ref 
 		}
 	}
 
+	if !s.HostEnabled(ctx, m.hostID) {
+		return nil
+	}
 	// No credit on the promoter's own booking, the host's, or a co-host's.
 	if b.UserID == m.userID {
 		return nil
@@ -207,17 +270,20 @@ func (s *PromoterService) Resolve(ctx context.Context, code, ip string) (*Promot
 	if !ok {
 		return nil, nil
 	}
-	var id uuid.UUID
+	var id, hostID uuid.UUID
 	var t PromoterTarget
 	var eventSlug sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT p.id, p.code, ev.slug, h.slug
+	err := s.db.QueryRowContext(ctx, `SELECT p.id, p.host_id, p.code, ev.slug, h.slug
 		FROM promoters p JOIN hosts h ON h.id = p.host_id LEFT JOIN events ev ON ev.id = p.event_id
-		WHERE lower(p.code) = lower($1) AND p.is_active`, c).Scan(&id, &t.Code, &eventSlug, &t.HostSlug)
+		WHERE lower(p.code) = lower($1) AND p.is_active`, c).Scan(&id, &hostID, &t.Code, &eventSlug, &t.HostSlug)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !s.HostEnabled(ctx, hostID) {
+		return nil, nil
 	}
 	t.EventSlug = eventSlug.String
 	if s.firstClick(ip+"|"+t.Code, time.Now()) {

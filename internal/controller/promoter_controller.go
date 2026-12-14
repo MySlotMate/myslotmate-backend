@@ -37,7 +37,7 @@ func NewPromoterController(p *service.PromoterService, ur repository.UserReposit
 
 func (c *PromoterController) on(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !c.promoters.Enabled() {
+		if !c.promoters.Enabled(r.Context()) {
 			RespondError(w, http.StatusNotFound, "not found")
 			return
 		}
@@ -55,6 +55,8 @@ func (c *PromoterController) RegisterRoutes(r chi.Router) {
 // ponytail: owner host only. Co-hosts are per event with no "manager" role
 // yet; add one when a co-host needs to run promoters.
 func (c *PromoterController) RegisterHostRoutes(r chi.Router) {
+	// Whether the signed-in host has Promoters, for the dashboard menu. Never 404s.
+	r.With(auth.RequireUser(c.firebaseAuth, c.jwtSecret)).Get("/me/promoters-access", c.Access)
 	r.Route("/me/promoters", func(r chi.Router) {
 		r.Use(c.on, auth.RequireUser(c.firebaseAuth, c.jwtSecret))
 		r.Get("/", c.List)
@@ -94,7 +96,24 @@ func (c *PromoterController) caller(w http.ResponseWriter, r *http.Request, need
 		RespondError(w, http.StatusForbidden, "you are not a host")
 		return uuid.Nil, uuid.Nil, false
 	}
+	if !c.promoters.HostEnabled(r.Context(), h.ID) {
+		RespondError(w, http.StatusForbidden, "Promoters isn't open for your account yet.")
+		return uuid.Nil, uuid.Nil, false
+	}
 	return u.ID, h.ID, true
+}
+
+// Access tells the dashboard whether to show Promoters to this host.
+func (c *PromoterController) Access(w http.ResponseWriter, r *http.Request) {
+	uid, _ := r.Context().Value(auth.ContextKeyUID).(string)
+	u, err := c.userRepo.GetByAuthUID(r.Context(), uid)
+	enabled := false
+	if err == nil && u != nil {
+		if h, herr := c.hostRepo.GetByUserID(r.Context(), u.ID); herr == nil && h != nil {
+			enabled = c.promoters.HostEnabled(r.Context(), h.ID)
+		}
+	}
+	RespondSuccess(w, http.StatusOK, map[string]bool{"enabled": enabled})
 }
 
 // period reads ?from&to as RFC3339 or YYYY-MM-DD (IST); to is exclusive.

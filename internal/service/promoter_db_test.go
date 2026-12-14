@@ -35,7 +35,14 @@ func promoterDB(t *testing.T) *promoterFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	return &promoterFixture{db: db, svc: NewPromoterService(db, repository.NewUserRepository(db), true)}
+	setPromoterSettings(t, db, `{"enabled": true}`)
+	return &promoterFixture{db: db, svc: NewPromoterService(db, repository.NewUserRepository(db))}
+}
+
+func setPromoterSettings(t *testing.T, db *sql.DB, value string) {
+	t.Helper()
+	mustExec(t, db, `INSERT INTO platform_settings (key, value, updated_at) VALUES ($1, $2, now())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, PromoterSettingsKey, value)
 }
 
 func (f *promoterFixture) user(t *testing.T) uuid.UUID {
@@ -309,4 +316,34 @@ func TestPromoterCodeIsNotAnAccessCode(t *testing.T) {
 	if bs.isPromoterCoupon(context.Background(), plain) {
 		t.Error("plain host code treated as a promoter code")
 	}
+}
+
+// The admin's switch: off means nothing is credited; a host list limits it.
+func TestPromoterAdminSwitch(t *testing.T) {
+	f := promoterDB(t)
+	ctx := context.Background()
+	_, pilotHost, pilotEvent := f.host(t, time.Now().Add(72*time.Hour))
+	_, otherHost, otherEvent := f.host(t, time.Now().Add(72*time.Hour))
+	_, _, pilotCode := f.promoter(t, pilotHost, PromoterPercent, 10, nil)
+	_, _, otherCode := f.promoter(t, otherHost, PromoterPercent, 10, nil)
+	guest := f.user(t)
+
+	setPromoterSettings(t, f.db, `{"enabled": true, "host_ids": ["`+pilotHost.String()+`"]}`)
+	f.svc = NewPromoterService(f.db, repository.NewUserRepository(f.db))
+	if r := f.row(t, f.book(t, pilotEvent, guest, 1, 50000, 45000, nil, pilotCode)); r == nil {
+		t.Error("pilot host's booking not credited")
+	}
+	if r := f.row(t, f.book(t, otherEvent, guest, 1, 50000, 45000, nil, otherCode)); r != nil {
+		t.Error("host outside the pilot credited")
+	}
+	if tgt, _ := f.svc.Resolve(ctx, otherCode, "9.9.9.9"); tgt != nil {
+		t.Error("link of a host outside the pilot resolved")
+	}
+
+	setPromoterSettings(t, f.db, `{"enabled": false}`)
+	f.svc = NewPromoterService(f.db, repository.NewUserRepository(f.db))
+	if r := f.row(t, f.book(t, pilotEvent, guest, 1, 50000, 45000, nil, pilotCode)); r != nil {
+		t.Error("credited while switched off")
+	}
+	setPromoterSettings(t, f.db, `{"enabled": true}`)
 }

@@ -39,8 +39,9 @@ func NewBlogController(br repository.BlogRepository, ur repository.UserRepositor
 // RegisterRoutes registers routes for the blog controller on the provided router
 func (c *BlogController) RegisterRoutes(r chi.Router) {
 	r.Route("/blogs", func(r chi.Router) {
-		// Admin-only routes — accept both static admin JWT and Firebase tokens
-		adminMW := auth.RequireAdmin(c.firebaseAuth, c.adminEmail, c.jwtSecret)
+		// Admin routes — accept static admin JWT and Firebase tokens.
+		// OrStaff: the marketing login manages blogs too.
+		adminMW := auth.OrStaff(c.jwtSecret, auth.RequireAdmin(c.firebaseAuth, c.adminEmail, c.jwtSecret))
 		r.With(adminMW).Post("/", c.CreateBlog)
 		r.With(adminMW).Get("/admin", c.ListAllBlogs)
 		r.With(adminMW).Put("/{blogID}", c.UpdateBlog)
@@ -111,6 +112,12 @@ func (c *BlogController) CreateBlog(w http.ResponseWriter, r *http.Request) {
 	} else if authEmail != "" {
 		// Static JWT auth path — look up user by email
 		adminUser, err := c.userRepo.GetByEmail(r.Context(), authEmail)
+		if err != nil || adminUser == nil {
+			// The marketing login has no user row, and blogs.author_id must
+			// reference one: file the post under the primary admin.
+			primary, _, _ := strings.Cut(c.adminEmail, ",")
+			adminUser, err = c.userRepo.GetByEmail(r.Context(), strings.TrimSpace(primary))
+		}
 		if err != nil || adminUser == nil {
 			// Fallback: use the admin email as author name with a nil UUID
 			authorName = authEmail

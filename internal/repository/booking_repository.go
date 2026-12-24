@@ -32,6 +32,8 @@ type BookingRepository interface {
 	ListRecentCancelledByEventIDs(ctx context.Context, eventIDs []uuid.UUID, limit int) ([]*models.Booking, error)
 	CountConfirmedByEventIDs(ctx context.Context, eventIDs []uuid.UUID) (int, error)
 	MarkWhatsappNotificationSent(ctx context.Context, id uuid.UUID) error
+	ClaimWhatsappNotification(ctx context.Context, id uuid.UUID) (bool, error)
+	ReleaseWhatsappNotification(ctx context.Context, id uuid.UUID) error
 	MarkEmailNotificationSent(ctx context.Context, id uuid.UUID) error
 	MarkEmailReminderNotificationSent(ctx context.Context, id uuid.UUID) error
 	MarkWhatsappReminderNotificationSent(ctx context.Context, id uuid.UUID) error
@@ -500,6 +502,25 @@ func (r *postgresBookingRepository) CountConfirmedByEventIDs(ctx context.Context
 
 func (r *postgresBookingRepository) MarkWhatsappNotificationSent(ctx context.Context, id uuid.UUID) error {
 	query := `UPDATE bookings SET notification_sent_whatsapp = true WHERE id = $1`
+	_, err := r.db.ExecContext(ctx, query, id)
+	return err
+}
+
+// ClaimWhatsappNotification flips the sent flag and reports whether this caller
+// flipped it, so only one of several concurrent auto-sends goes out.
+func (r *postgresBookingRepository) ClaimWhatsappNotification(ctx context.Context, id uuid.UUID) (bool, error) {
+	query := `UPDATE bookings SET notification_sent_whatsapp = true WHERE id = $1 AND notification_sent_whatsapp IS NOT TRUE`
+	res, err := r.db.ExecContext(ctx, query, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ReleaseWhatsappNotification undoes a claim after a failed send.
+func (r *postgresBookingRepository) ReleaseWhatsappNotification(ctx context.Context, id uuid.UUID) error {
+	query := `UPDATE bookings SET notification_sent_whatsapp = false WHERE id = $1`
 	_, err := r.db.ExecContext(ctx, query, id)
 	return err
 }

@@ -490,7 +490,7 @@ func (c *BookingController) SendTicketNotification(w http.ResponseWriter, r *htt
 		return
 	}
 
-	err = c.bookingService.SendTicketNotification(r.Context(), bookingID, header.Filename, pdfBytes)
+	err = c.bookingService.SendTicketNotification(r.Context(), bookingID, header.Filename, pdfBytes, r.FormValue("auto") == "true")
 	if err != nil {
 		RespondError(w, http.StatusInternalServerError, err.Error())
 		return

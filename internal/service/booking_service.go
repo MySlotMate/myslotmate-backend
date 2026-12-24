@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -27,7 +28,7 @@ type BookingService interface {
 	CancelBookingByHost(ctx context.Context, bookingID uuid.UUID) (*models.Booking, error)
 	GetUserBookings(ctx context.Context, userID uuid.UUID) ([]*models.Booking, error)
 	GetBooking(ctx context.Context, bookingID uuid.UUID) (*models.Booking, error)
-	SendTicketNotification(ctx context.Context, bookingID uuid.UUID, fileName string, pdfBytes []byte) error
+	SendTicketNotification(ctx context.Context, bookingID uuid.UUID, fileName string, pdfBytes []byte, auto bool) error
 	// VerifyScannedTicket judges a scanned ticket against the event and
 	// occurrence the host is currently manning, without changing anything.
 	VerifyScannedTicket(ctx context.Context, req ScanVerifyRequest) (*ScanResult, error)
@@ -1513,7 +1514,7 @@ func (s *bookingService) CheckInScannedTicket(ctx context.Context, req ScanCheck
 	return res, nil
 }
 
-func (s *bookingService) SendTicketNotification(ctx context.Context, bookingID uuid.UUID, fileName string, pdfBytes []byte) error {
+func (s *bookingService) SendTicketNotification(ctx context.Context, bookingID uuid.UUID, fileName string, pdfBytes []byte, auto bool) error {
 	booking, err := s.bookingRepo.GetByID(ctx, bookingID)
 	if err != nil {
 		return fmt.Errorf("failed to fetch booking: %w", err)
@@ -1538,5 +1539,34 @@ func (s *bookingService) SendTicketNotification(ctx context.Context, bookingID u
 		return fmt.Errorf("event not found")
 	}
 
-	return s.notificationService.SendBookingConfirmationWhatsappWithPDF(ctx, booking, user, event, fileName, pdfBytes)
+	send := func(ctx context.Context) error {
+		return s.notificationService.SendBookingConfirmationWhatsappWithPDF(ctx, booking, user, event, fileName, pdfBytes)
+	}
+	if !auto {
+		return send(ctx)
+	}
+	return sendTicketOnce(ctx, s.bookingRepo, bookingID, send)
+}
+
+type whatsappClaimer interface {
+	ClaimWhatsappNotification(ctx context.Context, id uuid.UUID) (bool, error)
+	ReleaseWhatsappNotification(ctx context.Context, id uuid.UUID) error
+}
+
+// sendTicketOnce runs send only if no ticket has gone out for this booking. The
+// confirmation page asks on every open, so the server has to be the one to refuse.
+func sendTicketOnce(ctx context.Context, repo whatsappClaimer, id uuid.UUID, send func(context.Context) error) error {
+	// A closed or reloaded page must not abort a send halfway.
+	ctx = context.WithoutCancel(ctx)
+	claimed, err := repo.ClaimWhatsappNotification(ctx, id)
+	if err != nil || !claimed {
+		return err
+	}
+	if err := send(ctx); err != nil {
+		if rerr := repo.ReleaseWhatsappNotification(ctx, id); rerr != nil {
+			log.Printf("[BOOKING] release WhatsApp claim for %s: %v", id, rerr)
+		}
+		return err
+	}
+	return nil
 }

@@ -151,24 +151,23 @@ type AdminAuthConfig struct {
 }
 
 type Config struct {
-	HTTPPort          string
-	AdminEmail        string
-	RenderExternalURL string // RENDER_EXTERNAL_URL, used for self-ping keep-alive
-	FrontendBaseURL   string // FRONTEND_BASE_URL, public site root used to build event links
-	AdminAuth         AdminAuthConfig
-	Firebase          FirebaseConfig
-	Database          DatabaseConfig
-	Aadhar            AadharConfig
-	Setu              SetuConfig
-	Razorpay          RazorpayConfig
-	Cashfree          CashfreeConfig
-	S3                S3Config
-	Twilio            TwilioConfig
-	SMTP              SMTPConfig
-	Gemini            GeminiConfig
-	Pinecone          PineconeConfig
-	Kapso             KapsoConfig
-	MessageCentral    MessageCentralConfig
+	HTTPPort        string
+	AdminEmail      string
+	FrontendBaseURL string // FRONTEND_BASE_URL, public site root used to build event links
+	AdminAuth       AdminAuthConfig
+	Firebase        FirebaseConfig
+	Database        DatabaseConfig
+	Aadhar          AadharConfig
+	Setu            SetuConfig
+	Razorpay        RazorpayConfig
+	Cashfree        CashfreeConfig
+	S3              S3Config
+	Twilio          TwilioConfig
+	SMTP            SMTPConfig
+	Gemini          GeminiConfig
+	Pinecone        PineconeConfig
+	Kapso           KapsoConfig
+	MessageCentral  MessageCentralConfig
 }
 
 // Load reads configuration from environment variables (optionally via .env).
@@ -177,10 +176,9 @@ func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	cfg := &Config{
-		HTTPPort:          getEnv("HTTP_PORT", "8080"),
-		AdminEmail:        getEnv("ADMIN_EMAIL", ""),
-		RenderExternalURL: getEnv("RENDER_EXTERNAL_URL", ""),
-		FrontendBaseURL:   strings.TrimRight(getEnv("FRONTEND_BASE_URL", "https://myslotmate.com"), "/"),
+		HTTPPort:        getEnv("HTTP_PORT", "8080"),
+		AdminEmail:      getEnv("ADMIN_EMAIL", ""),
+		FrontendBaseURL: strings.TrimRight(getEnv("FRONTEND_BASE_URL", "https://myslotmate.com"), "/"),
 		AdminAuth: AdminAuthConfig{
 			Username:  getEnv("ADMIN_USERNAME", "admin@myslotmate.com"),
 			Password:  getEnv("ADMIN_PASSWORD", "Admin@12345"),

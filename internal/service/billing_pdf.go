@@ -92,7 +92,7 @@ func RenderInvoicePDF(inv *models.Invoice) ([]byte, error) {
 	switch {
 	case inv.BuyerGSTIN != nil && *inv.BuyerGSTIN != "":
 		pdf.MultiCell(pageW, 4.5, "GSTIN: "+*inv.BuyerGSTIN, "", "L", false)
-	case inv.SourceType == models.InvoiceSourceHostCommission || inv.SourceType == models.InvoiceSourceBoostBudget:
+	case inv.SourceType == models.InvoiceSourceHostCommission || inv.SourceType == models.InvoiceSourceBoostBudget || inv.SourceType == models.InvoiceSourceHostPro:
 		pdf.MultiCell(pageW, 4.5, "Unregistered", "", "L", false)
 	default:
 		pdf.MultiCell(pageW, 4.5, "Unregistered (consumer)", "", "L", false)
@@ -203,6 +203,9 @@ func RenderInvoicePDF(inv *models.Invoice) ([]byte, error) {
 		if inv.Kind == models.InvoiceKindCreditNote {
 			note = "This credit note reverses the Marketing Boost commission on bookings that were refunded after the invoice above."
 		}
+	}
+	if inv.SourceType == models.InvoiceSourceHostPro {
+		note = "Your Myslotmate Pro plan for the dates above. The price includes GST."
 	}
 	if inv.SourceType == models.InvoiceSourceBoostBudget {
 		note = "Ad budget for your Marketing Boost, spent in full on your event's ads. GST is added on top. The budget is not refundable."

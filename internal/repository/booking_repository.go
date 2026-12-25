@@ -20,6 +20,11 @@ type BookingRepository interface {
 	ListByEventOccurrence(ctx context.Context, eventID uuid.UUID, occurrenceDate time.Time) ([]*models.Booking, error)
 	ListAttendeesByEventID(ctx context.Context, eventID uuid.UUID) ([]*models.Attendee, error)
 	ListAttendeesByEventOccurrence(ctx context.Context, eventID uuid.UUID, occurrenceDate time.Time) ([]*models.Attendee, error)
+	// AttachUPIPayments fills DirectPayment on bookings paid straight to the host.
+	AttachUPIPayments(ctx context.Context, bookings ...*models.Booking) error
+	// HasUPIRefundDue reports whether a guest of this event is still waiting for
+	// their direct UPI payment back.
+	HasUPIRefundDue(ctx context.Context, eventID uuid.UUID) (bool, error)
 	GetTotalBookedQuantity(ctx context.Context, eventID uuid.UUID) (int, error)
 	GetTotalBookedQuantityForOccurrence(ctx context.Context, eventID uuid.UUID, occurrenceDate time.Time) (int, error)
 	// HasActiveBookingForOccurrence reports whether the user already holds an
@@ -115,6 +120,8 @@ type HostSale struct {
 	OccurrenceDate  time.Time
 	Quantity        int
 	AmountCents     int64
+	DirectUPI       bool   // paid to the host's own UPI; AmountCents is then that payment
+	UPIStatus       string // that payment's status: received, or how far its refund is
 	NetEarningCents *int64 // host's share before TCS/TDS — nil for free bookings
 	HostPayoutCents *int64 // what the host is paid: net less TCS/TDS (falls back to net for older bookings)
 	TcsCents        int64  // GST TCS stamped on this booking
@@ -155,14 +162,16 @@ func (r *postgresBookingRepository) ListHostSales(ctx context.Context, hostID uu
 			b.id,           b.event_id,     e.title,
 			b.user_id,      u.name,         u.email,         u.avatar_url,
 			b.occurrence_date, b.quantity,
-			b.amount_cents, b.net_earning_cents, b.service_fee_cents,
+			COALESCE(p.amount_cents, b.amount_cents), p.booking_id IS NOT NULL, COALESCE(p.status, ''), b.net_earning_cents, b.service_fee_cents,
 			b.status,       b.created_at,   b.cancelled_at,
 			COALESCE(b.host_payout_cents, b.net_earning_cents),
 			b.tcs_cents, b.tds_cents, b.boost_commission_cents
 		FROM bookings b
 		JOIN events e ON e.id = b.event_id
 		JOIN users  u ON u.id = b.user_id
+		LEFT JOIN upi_payments p ON p.booking_id = b.id
 		WHERE e.host_id = $1
+		  AND (p.booking_id IS NULL OR p.status IN ('received', 'refund_due', 'refund_sent', 'refund_disputed', 'refunded'))
 		  AND ($4::timestamptz IS NULL OR b.created_at >= $4)
 		ORDER BY b.created_at DESC
 		LIMIT $2 OFFSET $3`
@@ -180,7 +189,7 @@ func (r *postgresBookingRepository) ListHostSales(ctx context.Context, hostID uu
 			&s.BookingID, &s.EventID, &s.EventTitle,
 			&s.BuyerUserID, &s.BuyerName, &s.BuyerEmail, &s.BuyerAvatarURL,
 			&s.OccurrenceDate, &s.Quantity,
-			&amount, &s.NetEarningCents, &s.ServiceFeeCents,
+			&amount, &s.DirectUPI, &s.UPIStatus, &s.NetEarningCents, &s.ServiceFeeCents,
 			&s.Status, &s.CreatedAt, &s.CancelledAt,
 			&s.HostPayoutCents, &s.TcsCents, &s.TdsCents, &s.BoostCommissionCents,
 		); err != nil {
@@ -481,6 +490,8 @@ func (r *postgresBookingRepository) ListRecentCancelledByEventIDs(ctx context.Co
 		  -- "Recent" = last 7 days; otherwise one old cancellation stayed in the host's
 		  -- notifications forever.
 		  AND cancelled_at > now() - interval '7 days'
+		  -- a direct UPI seat nobody paid for, or the host turned down, isn't a guest cancelling
+		  AND NOT EXISTS (SELECT 1 FROM upi_payments p WHERE p.booking_id = bookings.id AND p.status IN ('expired', 'cancelled', 'not_received'))
 		ORDER BY cancelled_at DESC LIMIT $2`
 	rows, err := r.db.QueryContext(ctx, query, pq.Array(eventIDs), limit)
 	if err != nil {
@@ -539,6 +550,8 @@ func (r *postgresBookingRepository) ListPendingReminderNotifications(ctx context
 		FROM bookings
 		WHERE status IN ('pending', 'confirmed')
 		  AND (reminder_notification_sent_email = false OR reminder_notification_sent_whatsapp = false)
+		  -- no "see you soon" for a seat the host hasn't confirmed payment for
+		  AND NOT (status = 'pending' AND EXISTS (SELECT 1 FROM upi_payments p WHERE p.booking_id = bookings.id))
 		LIMIT $1`
 	rows, err := r.db.QueryContext(ctx, query, limit)
 	if err != nil {

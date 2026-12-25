@@ -198,6 +198,9 @@ func (s *passService) PurchasePass(ctx context.Context, userID, eventID uuid.UUI
 	if err != nil {
 		return nil, fmt.Errorf("host lookup failed: %w", err)
 	}
+	if host == nil || host.ApplicationStatus != models.HostApplicationApproved {
+		return nil, ErrHostCannotSell
+	}
 	hostAccount, err := s.accountRepo.GetByOwner(ctx, models.AccountOwnerHost, host.ID)
 	if err != nil {
 		return nil, fmt.Errorf("host account not found: %w", err)

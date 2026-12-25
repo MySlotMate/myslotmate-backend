@@ -100,6 +100,7 @@ func main() {
 		eventRepo,
 		repository.NewUserRepository(conn),
 		provider,
+		&payout.AccountCipher{}, // the seeded rows are plain; no key needed
 		event.GetDispatcher(),
 		nil, // no email from the harness
 		"http://localhost:3000",

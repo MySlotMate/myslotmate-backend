@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"myslotmate-backend/internal/lib/payment"
 	"myslotmate-backend/internal/lib/payout"
@@ -25,6 +26,13 @@ type WebhookController struct {
 	payoutProvider  payout.Provider
 	paymentProvider payment.Provider
 	boosts          *service.BoostService // Boost ad budget payments; nil = none
+	pro             *service.ProService   // Pro plan payments; nil = none
+}
+
+// WithPro routes Pro plan payments to the Pro service before the wallet.
+func (c *WebhookController) WithPro(p *service.ProService) *WebhookController {
+	c.pro = p
+	return c
 }
 
 // WithBoost routes Boost budget payments (checkout orders and payment links)
@@ -165,7 +173,7 @@ func (c *WebhookController) HandlePayoutWebhook(w http.ResponseWriter, r *http.R
 			hdrs = append(hdrs, k)
 		}
 		sort.Strings(hdrs)
-		bodyPreview := string(body)
+		bodyPreview := payout.RedactAccountNumbers(string(body))
 		if len(bodyPreview) > 1500 {
 			bodyPreview = bodyPreview[:1500]
 		}
@@ -291,12 +299,21 @@ type RazorpayPaymentWebhookEvent struct {
 			Entity struct {
 				ID      string `json:"id"`       // pay_xxxxx
 				OrderID string `json:"order_id"` // order_xxxxx
+				// Set on subscription charges, which come as invoices.
+				InvoiceID string `json:"invoice_id"`
 				Amount  int64  `json:"amount"`
 				Status  string `json:"status"` // captured, failed
 				// Razorpay sends {} or [] here, so it's decoded leniently (paymentNotes).
 				Notes json.RawMessage `json:"notes"`
 			} `json:"entity"`
 		} `json:"payment"`
+		Subscription struct {
+			Entity struct {
+				ID        string `json:"id"` // sub_xxxxx
+				ChargeAt  int64  `json:"charge_at"`
+				PaidCount int    `json:"paid_count"`
+			} `json:"entity"`
+		} `json:"subscription"`
 		PaymentLink struct {
 			Entity struct {
 				ID string `json:"id"` // plink_xxxxx
@@ -341,6 +358,11 @@ func (c *WebhookController) HandlePaymentWebhook(w http.ResponseWriter, r *http.
 		return
 	}
 
+	if strings.HasPrefix(event.Event, "subscription.") {
+		c.handleSubscription(w, r, &event)
+		return
+	}
+
 	switch event.Event {
 	case "payment.captured":
 		orderID := event.Payload.Payment.Entity.OrderID
@@ -348,6 +370,18 @@ func (c *WebhookController) HandlePaymentWebhook(w http.ResponseWriter, r *http.
 		if orderID == "" || paymentID == "" {
 			RespondError(w, http.StatusBadRequest, "Missing order_id or payment id in webhook payload")
 			return
+		}
+		if c.pro != nil {
+			handled, err := c.pro.HandleGatewayPayment(r.Context(), orderID, paymentID, event.Payload.Payment.Entity.Amount)
+			if err != nil {
+				log.Printf("[webhook/payment] pro payment for order %s: %v", orderID, err)
+				RespondError(w, http.StatusInternalServerError, "Failed to process payment webhook")
+				return
+			}
+			if handled {
+				RespondSuccess(w, http.StatusOK, map[string]string{"message": "pro payment processed"})
+				return
+			}
 		}
 		if c.boosts != nil {
 			handled, err := c.boosts.HandleGatewayPayment(r.Context(), orderID, "", paymentID,
@@ -361,6 +395,11 @@ func (c *WebhookController) HandlePaymentWebhook(w http.ResponseWriter, r *http.
 				RespondSuccess(w, http.StatusOK, map[string]string{"message": "boost payment processed"})
 				return
 			}
+		}
+		// A Pro renewal is recorded from subscription.charged, not from here.
+		if event.Payload.Payment.Entity.InvoiceID != "" || paymentNotes(event.Payload.Payment.Entity.Notes)["pro_autopay_id"] != "" {
+			RespondSuccess(w, http.StatusOK, map[string]string{"message": "subscription payment, handled by its own event"})
+			return
 		}
 		if err := c.userService.CreditWalletFromWebhook(r.Context(), orderID, paymentID); err != nil {
 			log.Printf("[webhook/payment] error crediting wallet for order %s: %v", orderID, err)
@@ -421,4 +460,29 @@ func (c *WebhookController) HandlePaymentWebhook(w http.ResponseWriter, r *http.
 		log.Printf("[webhook/payment] ignoring event: %s", event.Event)
 		RespondSuccess(w, http.StatusOK, map[string]string{"message": "event ignored"})
 	}
+}
+
+// handleSubscription passes a subscription event to Pro, the only product with
+// automatic renewal.
+func (c *WebhookController) handleSubscription(w http.ResponseWriter, r *http.Request, event *RazorpayPaymentWebhookEvent) {
+	sub, pay := event.Payload.Subscription.Entity, event.Payload.Payment.Entity
+	if c.pro == nil || sub.ID == "" {
+		RespondSuccess(w, http.StatusOK, map[string]string{"message": "event ignored"})
+		return
+	}
+	ev := service.ProAutopayEvent{Event: event.Event, SubscriptionID: sub.ID, At: time.Unix(event.CreatedAt, 0),
+		PaidCount: sub.PaidCount, PaymentID: pay.ID, OrderID: pay.OrderID, AmountPaise: pay.Amount}
+	if sub.ChargeAt > 0 {
+		ev.ChargeAt = time.Unix(sub.ChargeAt, 0)
+	}
+	handled, err := c.pro.HandleAutopayEvent(r.Context(), ev)
+	if err != nil {
+		log.Printf("[webhook/payment] %s for %s: %v", event.Event, sub.ID, err)
+		RespondError(w, http.StatusInternalServerError, "Failed to process subscription webhook")
+		return
+	}
+	if !handled {
+		log.Printf("[webhook/payment] %s for %s ignored", event.Event, sub.ID)
+	}
+	RespondSuccess(w, http.StatusOK, map[string]string{"message": "subscription event processed"})
 }

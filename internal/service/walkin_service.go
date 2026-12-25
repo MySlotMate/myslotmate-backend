@@ -328,6 +328,10 @@ func (s *walkInService) InitiateWalkIn(ctx context.Context, req WalkInInitiateRe
 		}, nil
 	}
 
+	if paidByUPI(evt) {
+		return nil, ErrDirectUPI // before any money moves
+	}
+
 	// PAID event → create a Razorpay order on the guest's wallet via the
 	// existing top-up flow. The admin completes checkout, then calls CompleteWalkIn.
 	order, err := s.userService.InitiateTopUp(ctx, guest.ID, TopUpRequest{

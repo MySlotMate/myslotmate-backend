@@ -182,12 +182,12 @@ func (p *CashfreeProvider) InitiateTransfer(ctx context.Context, req TransferReq
 	}
 
 	fmt.Printf("[CASHFREE] Response received: httpStatus=%d, bodyLength=%d, body=%s\n",
-		resp.StatusCode, len(respBody), string(respBody))
+		resp.StatusCode, len(respBody), RedactAccountNumbers(string(respBody), req.AccountNumber))
 
 	if resp.StatusCode >= 400 {
 		errorResp := &TransferResponse{
 			Status: "failed",
-			Error:  fmt.Sprintf("cashfree API error (HTTP %d): %s", resp.StatusCode, string(respBody)),
+			Error:  fmt.Sprintf("cashfree API error (HTTP %d): %s", resp.StatusCode, RedactAccountNumbers(string(respBody), req.AccountNumber)),
 		}
 		fmt.Printf("[CASHFREE] API error response: %v\n", errorResp)
 		return errorResp, nil
@@ -198,6 +198,7 @@ func (p *CashfreeProvider) InitiateTransfer(ctx context.Context, req TransferReq
 		fmt.Printf("[CASHFREE] Response parse error: %v\n", err)
 		return nil, fmt.Errorf("failed to parse cashfree response: %w", err)
 	}
+	parsed.Error = RedactAccountNumbers(parsed.Error, req.AccountNumber)
 
 	fmt.Printf("[CASHFREE] Response parsed: status=%s, providerRefID=%s, error=%s\n",
 		parsed.Status, parsed.ProviderRefID, parsed.Error)
@@ -246,10 +247,10 @@ func (p *CashfreeProvider) CheckStatus(ctx context.Context, transferID string) (
 		return nil, fmt.Errorf("failed to read cashfree response: %w", err)
 	}
 
-	fmt.Printf("[CASHFREE] CheckStatus transfer_id=%s httpStatus=%d body=%s\n", transferID, resp.StatusCode, string(respBody))
+	fmt.Printf("[CASHFREE] CheckStatus transfer_id=%s httpStatus=%d body=%s\n", transferID, resp.StatusCode, RedactAccountNumbers(string(respBody)))
 
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("cashfree API error (HTTP %d): %s", resp.StatusCode, string(respBody))
+		return nil, fmt.Errorf("cashfree API error (HTTP %d): %s", resp.StatusCode, RedactAccountNumbers(string(respBody)))
 	}
 
 	parsed, err := parseCashfreeTransferResponse(respBody)
@@ -583,13 +584,19 @@ var unusableBeneficiaryStatuses = map[string]bool{
 // code took any "already exists" answer as success and then paid req.BeneID,
 // which Cashfree rejected with beneficiary_not_found. Here we look the account
 // up and pay the id Cashfree already has.
-func (p *CashfreeProvider) ensureBeneficiary(ctx context.Context, req TransferRequest) (string, error) {
+//
+// Its errors are logged and saved to payments.last_error, and both Cashfree's
+// answers and Go's own HTTP errors (they quote the lookup URL) can carry the
+// account number, so it is stripped here once.
+func (p *CashfreeProvider) ensureBeneficiary(ctx context.Context, req TransferRequest) (_ string, err error) {
+	defer func() { err = redactError(err, req.AccountNumber) }()
+
 	beneID := strings.TrimSpace(req.BeneID)
 	if beneID == "" {
 		return "", fmt.Errorf("beneficiary ID is required (must be provided by service layer)")
 	}
 
-	err := p.addBeneficiary(ctx, beneID, req)
+	err = p.addBeneficiary(ctx, beneID, req)
 	if err == nil {
 		return beneID, nil
 	}
@@ -661,7 +668,8 @@ func (p *CashfreeProvider) fetchBeneficiary(ctx context.Context, query url.Value
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-	fmt.Printf("[CASHFREE] getBeneficiary response: status=%d, body=%s\n", resp.StatusCode, string(body))
+	fmt.Printf("[CASHFREE] getBeneficiary response: status=%d, body=%s\n", resp.StatusCode,
+		RedactAccountNumbers(string(body), query.Get("bank_account_number")))
 	if resp.StatusCode >= 400 {
 		return "", "", newCashfreeAPIError("getBeneficiary", resp.StatusCode, body)
 	}
@@ -685,8 +693,9 @@ func (p *CashfreeProvider) addBeneficiary(ctx context.Context, beneId string, re
 		beneficiaryName = "MySlotMate Host"
 	}
 
-	fmt.Printf("[CASHFREE] addBeneficiary: methodType=%s, beneId=%s, name=%s, account=%s, ifsc=%s, upi=%s\n",
-		req.MethodType, beneId, beneficiaryName, req.AccountNumber, req.IFSC, req.UPIID)
+	// Never log the account number, nor the request body that carries it.
+	fmt.Printf("[CASHFREE] addBeneficiary: methodType=%s, beneId=%s, name=%s, ifsc=%s, upi=%s\n",
+		req.MethodType, beneId, beneficiaryName, req.IFSC, req.UPIID)
 
 	// Build v2 request structure
 	reqPayload := &cashfreeV2BeneficiaryRequest{
@@ -706,8 +715,6 @@ func (p *CashfreeProvider) addBeneficiary(ctx context.Context, beneId string, re
 	if err != nil {
 		return fmt.Errorf("failed to marshal addBeneficiary payload: %w", err)
 	}
-
-	fmt.Printf("[CASHFREE] addBeneficiary request payload: %s\n", string(bodyBytes))
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -738,7 +745,8 @@ func (p *CashfreeProvider) addBeneficiary(ctx context.Context, beneId string, re
 	defer resp.Body.Close()
 
 	respBody, _ := io.ReadAll(resp.Body)
-	fmt.Printf("[CASHFREE] addBeneficiary response: status=%d, body=%s\n", resp.StatusCode, string(respBody))
+	fmt.Printf("[CASHFREE] addBeneficiary response: status=%d, body=%s\n", resp.StatusCode,
+		RedactAccountNumbers(string(respBody), req.AccountNumber))
 
 	if resp.StatusCode >= 400 {
 		return newCashfreeAPIError("addBeneficiary", resp.StatusCode, respBody)
@@ -751,7 +759,7 @@ func (p *CashfreeProvider) addBeneficiary(ctx context.Context, beneId string, re
 		// But don't fail - assume it worked if status was < 400
 	}
 
-	fmt.Printf("[CASHFREE] addBeneficiary completed: beneId=%s, response=%+v\n", beneId, addResp)
+	fmt.Printf("[CASHFREE] addBeneficiary completed: beneId=%s\n", beneId)
 	return nil
 }
 

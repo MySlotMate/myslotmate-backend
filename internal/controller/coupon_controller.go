@@ -68,6 +68,14 @@ type CouponController struct {
 	firebaseAuth   *fbauth.Client
 	adminEmail     string
 	jwtSecret      string
+	pro            *service.ProService // codes need Pro; nil = no lock
+}
+
+// WithPro locks making codes behind the host's Pro plan. Guests can always use
+// the codes a host already gave out.
+func (c *CouponController) WithPro(p *service.ProService) *CouponController {
+	c.pro = p
+	return c
 }
 
 func NewCouponController(couponRepo repository.CouponRepository, bookingService service.BookingService, eventRepo repository.EventRepository, userRepo repository.UserRepository, hostRepo repository.HostRepository, fa *fbauth.Client, adminEmail, jwtSecret string) *CouponController {
@@ -194,6 +202,9 @@ func (c *CouponController) CreateCoupon(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	body.HostID = hostID
+	if !allowPro(w, r, c.pro, hostID, service.ProCodes) {
+		return
+	}
 	code := strings.TrimSpace(body.Code)
 	if code == "" {
 		RespondError(w, http.StatusBadRequest, "code is required")
@@ -268,6 +279,9 @@ func (c *CouponController) BatchCreateCoupons(w http.ResponseWriter, r *http.Req
 		return
 	}
 	body.HostID = hostID
+	if !allowPro(w, r, c.pro, hostID, service.ProCodes) {
+		return
+	}
 	if body.Count < 1 || body.Count > 500 {
 		RespondError(w, http.StatusBadRequest, "count must be between 1 and 500")
 		return
@@ -389,6 +403,10 @@ func (c *CouponController) UpdateCoupon(w http.ResponseWriter, r *http.Request) 
 	isActive := existing.IsActive
 	if body.IsActive != nil {
 		isActive = *body.IsActive
+	}
+	// Turning a code off is always allowed; changing or reviving one is not.
+	if isActive && !allowPro(w, r, c.pro, hostID, service.ProCodes) {
+		return
 	}
 	code := strings.TrimSpace(body.Code)
 	if code == "" {

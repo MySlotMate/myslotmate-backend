@@ -16,6 +16,7 @@ const (
 	InvoiceSourceBooking        = "booking"
 	InvoiceSourcePass           = "pass"
 	InvoiceSourceHostCommission = "host_commission" // a host's monthly Boost commission
+	InvoiceSourceHostPro        = "host_pro"        // a host's Pro plan payment
 )
 
 // BillingSettings is MySlotMate's own details as the supplier (one row).

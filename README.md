@@ -429,7 +429,7 @@ myslotmate-backend/
 | `bank_name` | VARCHAR | Required for type=bank |
 | `account_type` | VARCHAR | `checking` \| `savings` |
 | `last_four_digits` | VARCHAR | Masked display |
-| `account_number_encrypted` | TEXT | Encrypted (never exposed in JSON) |
+| `account_number_encrypted` | TEXT | AES-256-GCM, never exposed in JSON. See `docs/payout-account-encryption.md` |
 | `ifsc` | VARCHAR | Bank IFSC code |
 | `beneficiary_name` | VARCHAR | Account holder name |
 | `upi_id` | VARCHAR | Required for type=upi (e.g. `user@okhdfc`) |

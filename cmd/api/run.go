@@ -175,6 +175,13 @@ func main() {
 		log.Printf("[API] Cashfree provider initialized with public key (length=%d)\n", len(cfg.Cashfree.PublicKey))
 	}
 	log.Println("Using Cashfree Payout Provider")
+	accountCipher, err := payout.NewAccountCipher(cfg.Cashfree.AccountEncryptionKey)
+	if err != nil {
+		log.Fatalf("payout encryption: %v", err)
+	}
+	if !accountCipher.HasKey() {
+		log.Println("Warning: PAYOUT_ENCRYPTION_KEY is not set — bank accounts cannot be added, and payouts to encrypted ones are refused")
+	}
 
 	// Strategy Pattern: Payment Collection Provider (Razorpay Standard)
 	rzpKeyID := cfg.Razorpay.KeyID
@@ -207,13 +214,16 @@ func main() {
 	userService := service.NewUserService(userRepo, hostRepo, savedExpRepo, accountRepo, paymentRepo, ledgerRepo, attendeeProfileRepo, workerPool, dispatcher, aadharProvider, paymentProvider, notifService, otpClient, cfg.AdminAuth.JWTSecret, fbApp.Auth)
 	hostService := service.NewHostService(hostRepo, userRepo, eventRepo, bookingRepo, reviewRepo, payoutRepo, accountRepo, uploadService, dispatcher, notifService)
 	bookingService := service.NewBookingService(dbConn, bookingRepo, eventRepo, accountRepo, paymentRepo, payoutRepo, hostRepo, userRepo, ledgerRepo, eventPriceTierRepo, attendeeProfileRepo, couponRepo, joinRequestRepo, passRepo, userService, dispatcher, notifService)
-	eventService := service.NewEventService(eventRepo, bookingRepo, accountRepo, ledgerRepo, eventPriceTierRepo, attendeeProfileRepo, dispatcher, bookingService, hostRepo)
+	service.SiteURL = cfg.FrontendBaseURL
+	service.TeamEmail = cfg.AdminEmail
+	upiService := service.NewUPIService(dbConn, userRepo, hostRepo, otpClient, cfg.AdminAuth.JWTSecret)
+	eventService := service.NewEventService(eventRepo, bookingRepo, accountRepo, ledgerRepo, eventPriceTierRepo, attendeeProfileRepo, dispatcher, bookingService, hostRepo, upiService)
 	joinRequestService := service.NewJoinRequestService(joinRequestRepo, eventRepo, attendeeProfileRepo, hostRepo, service.NewJoinRequestNotifier(notifService))
 	reviewService := service.NewReviewService(reviewRepo, eventRepo, hostRepo, dispatcher)
 	inboxService := service.NewInboxService(inboxRepo, eventRepo, socketService)
 	supportService := service.NewSupportService(supportRepo)
 	passService := service.NewPassService(dbConn, passRepo, eventRepo, accountRepo, paymentRepo, payoutRepo, hostRepo, ledgerRepo, bookingRepo, userRepo, bookingService, eventService, notifService, couponRepo, joinRequestRepo)
-	payoutService := service.NewPayoutService(payoutRepo, accountRepo, paymentRepo, bookingRepo, hostRepo, ledgerRepo, cohostRepo, eventRepo, userRepo, payoutProvider, dispatcher, notifService, cfg.FrontendBaseURL)
+	payoutService := service.NewPayoutService(payoutRepo, accountRepo, paymentRepo, bookingRepo, hostRepo, ledgerRepo, cohostRepo, eventRepo, userRepo, payoutProvider, accountCipher, dispatcher, notifService, cfg.FrontendBaseURL)
 
 	// Initialize reminder scheduler
 	var reminderScheduler *notification.ReminderScheduler
@@ -245,6 +255,8 @@ func main() {
 		}
 	}()
 
+	proService := service.NewProService(dbConn, userRepo, hostRepo, paymentProvider)
+	proController := controller.NewProController(proService, userRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret)
 	profileController := controller.NewProfileController(hostService, eventRepo, repository.NewAlbumRepository(dbConn), repository.NewConnectionRepository(dbConn), userRepo, uploadService, fbApp.Auth, cfg.AdminAuth.JWTSecret)
 	userController := controller.NewUserController(userService, fbApp.Auth, cfg.AdminAuth.JWTSecret).WithProfile(profileController)
 	hostController := controller.NewHostController(hostService).WithProfile(profileController)
@@ -252,36 +264,38 @@ func main() {
 		WithAuth(userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret).
 		WithAdminEmail(cfg.AdminEmail).
 		WithGalleryNotifier(controller.NewGalleryNotifier(dbConn, notifService, cfg.FrontendBaseURL)).
-		WithAttention(repository.NewAttentionRepository(dbConn))
+		WithAttention(repository.NewAttentionRepository(dbConn)).
+		WithPro(proService)
 	bookingController := controller.NewBookingController(bookingService).
 		WithAuth(userRepo, hostRepo, eventRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail).
 		WithAttribution(attributionRepo).
 		WithPromoters(promoterService)
 	passController := controller.NewPassController(passService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret)
-	couponController := controller.NewCouponController(couponRepo, bookingService, eventRepo, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
+	couponController := controller.NewCouponController(couponRepo, bookingService, eventRepo, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret).WithPro(proService)
 	joinRequestController := controller.NewJoinRequestController(joinRequestService, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
 	walkInService := service.NewWalkInService(userRepo, bookingRepo, eventRepo, eventPriceTierRepo, attendeeProfileRepo, userService, bookingService)
 	walkInController := controller.NewWalkInController(walkInService, userRepo, hostRepo, fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret)
 	bookingImportService := service.NewBookingImportService(bookingImportRepo, eventRepo, eventPriceTierRepo, walkInService, bookingService, workerPool)
-	bookingImportController := controller.NewBookingImportController(bookingImportService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret)
+	bookingImportController := controller.NewBookingImportController(bookingImportService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret).WithPro(proService)
 	// Re-drive imports a previous process left mid-flight — the worker pool is
 	// in-memory, so a PM2/Render restart otherwise strands them at 'processing'
 	// with rows still pending.
 	bookingImportService.ResumeInterrupted(context.Background())
 	reviewController := controller.NewReviewController(reviewService)
 	inboxController := controller.NewInboxController(inboxService)
-	payoutController := controller.NewPayoutController(payoutService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret)
+	payoutController := controller.NewPayoutController(payoutService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret).WithPro(proService)
 	hostController.WithHostRoutes(payoutController)
 
 	// Event Boost: host requests, admin proposals, commission while live.
 	boostService := service.NewBoostService(dbConn, eventRepo, eventPriceTierRepo, hostRepo, userRepo, eventService,
 		newBoostMailer(cfg), cfg.AdminEmail, cfg.FrontendBaseURL)
 	go boostService.RunAutoEnd(ctx, 15*time.Minute)
+	go bookingService.RunUPITimers(ctx)
 	boostController := controller.NewBoostController(boostService, userRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
 	promoterController := controller.NewPromoterController(promoterService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
 	hostController.WithHostRoutes(promoterController)
 	hostController.WithHostRoutes(boostController).WithPremium(boostService.IsPremium)
-	webhookController := controller.NewWebhookController(payoutService, userService, payoutProvider, paymentProvider).WithBoost(boostService)
+	webhookController := controller.NewWebhookController(payoutService, userService, payoutProvider, paymentProvider).WithBoost(boostService).WithPro(proService)
 	supportController := controller.NewSupportController(supportService, uploadService)
 	uploadController := controller.NewUploadController(uploadService).
 		WithAuth(fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
@@ -382,6 +396,8 @@ func main() {
 		billingController,
 		boostController,
 		promoterController,
+		proController,
+		controller.NewUPIController(upiService, bookingService, proController, cfg.AdminEmail),
 	)
 
 	srv := &http.Server{

@@ -96,7 +96,7 @@ type AddPayoutMethodRequest struct {
 	Type            models.PayoutMethodType
 	BankName        *string
 	AccountType     *string
-	AccountNumber   *string // will be encrypted + last 4 stored
+	AccountNumber   *string // stored encrypted, plus the last 4 digits
 	IFSC            *string
 	BeneficiaryName *string
 	UPIID           *string
@@ -191,6 +191,7 @@ type payoutService struct {
 	eventRepo   repository.EventRepository
 	userRepo    repository.UserRepository
 	provider    payout.Provider
+	accounts    *payout.AccountCipher // encrypts bank account numbers at rest
 	dispatcher  *event.Dispatcher
 	// notif and frontendBaseURL are used only to tell an invited co-host that
 	// they were invited. Both may be zero — co-hosting works without them, the
@@ -210,6 +211,7 @@ func NewPayoutService(
 	er repository.EventRepository,
 	ur repository.UserRepository,
 	provider payout.Provider,
+	accounts *payout.AccountCipher,
 	d *event.Dispatcher,
 	notif notification.NotificationService,
 	frontendBaseURL string,
@@ -225,6 +227,7 @@ func NewPayoutService(
 		eventRepo:       er,
 		userRepo:        ur,
 		provider:        provider,
+		accounts:        accounts,
 		dispatcher:      d,
 		notif:           notif,
 		frontendBaseURL: frontendBaseURL,
@@ -232,6 +235,44 @@ func NewPayoutService(
 }
 
 // ── Payout Methods ──────────────────────────────────────────────────────────
+
+var (
+	ErrBankAccountsUnavailable = errors.New("bank accounts cannot be added right now, please try again later")
+	ErrBankAccountUnreadable   = errors.New("payouts to this bank account are unavailable right now, please contact support")
+)
+
+// sealAccountNumber returns the last four digits and the encrypted value to
+// store for a bank method (both nil for UPI). It fails rather than store a
+// plain number.
+func (s *payoutService) sealAccountNumber(req AddPayoutMethodRequest) (lastFour, encrypted *string, err error) {
+	if req.Type != models.PayoutMethodBank || req.AccountNumber == nil || *req.AccountNumber == "" {
+		return nil, nil, nil
+	}
+	num := *req.AccountNumber
+	if len(num) >= 4 {
+		lastFour = strPtr(num[len(num)-4:])
+	}
+	sealed, err := s.accounts.Encrypt(num)
+	if err != nil {
+		fmt.Printf("[PAYOUT] refusing to store a bank account: %v\n", err)
+		return nil, nil, ErrBankAccountsUnavailable
+	}
+	return lastFour, &sealed, nil
+}
+
+// openAccountNumber decrypts a method's account number, for a transfer only.
+// Empty for UPI.
+func (s *payoutService) openAccountNumber(pm *models.PayoutMethod) (string, error) {
+	if pm.Type != models.PayoutMethodBank || pm.AccountNumberEncrypted == nil {
+		return "", nil
+	}
+	num, err := s.accounts.Decrypt(*pm.AccountNumberEncrypted)
+	if err != nil {
+		fmt.Printf("[PAYOUT] method %s: %v\n", pm.ID, err)
+		return "", ErrBankAccountUnreadable
+	}
+	return num, nil
+}
 
 func (s *payoutService) AddPayoutMethod(ctx context.Context, hostID uuid.UUID, req AddPayoutMethodRequest) (*models.PayoutMethod, error) {
 	fmt.Printf("[PAYOUT] AddPayoutMethod: hostID=%s, type=%s\n", hostID, req.Type)
@@ -245,17 +286,10 @@ func (s *payoutService) AddPayoutMethod(ctx context.Context, hostID uuid.UUID, r
 	isPrimary := len(existing) == 0
 	fmt.Printf("[PAYOUT] AddPayoutMethod: existing methods=%d, isPrimary=%v\n", len(existing), isPrimary)
 
-	// Mask + encrypt account number for bank type
-	var lastFour *string
-	var encrypted *string
-	if req.Type == models.PayoutMethodBank && req.AccountNumber != nil {
-		num := *req.AccountNumber
-		if len(num) >= 4 {
-			l4 := num[len(num)-4:]
-			lastFour = &l4
-		}
-		// In production, encrypt with KMS/vault. For now, store raw (marked as encrypted field).
-		encrypted = req.AccountNumber
+	// The number itself is never stored: last 4 for display, the rest encrypted.
+	lastFour, encrypted, err := s.sealAccountNumber(req)
+	if err != nil {
+		return nil, err
 	}
 
 	methodID := uuid.New()
@@ -302,8 +336,8 @@ func (s *payoutService) AddPayoutMethod(ctx context.Context, hostID uuid.UUID, r
 
 	// Set bank or UPI details
 	if req.Type == models.PayoutMethodBank {
-		if encrypted != nil {
-			transferReq.AccountNumber = *encrypted
+		if req.AccountNumber != nil {
+			transferReq.AccountNumber = *req.AccountNumber
 		}
 		if req.IFSC != nil {
 			transferReq.IFSC = *req.IFSC
@@ -580,6 +614,13 @@ func (s *payoutService) RequestWithdrawal(ctx context.Context, hostID uuid.UUID,
 	}
 	fmt.Printf("[PAYOUT] Payout method selected: methodID=%s, type=%s, verified=true\n", payoutMethod.ID, payoutMethod.Type)
 
+	// Before anything is recorded: an account we cannot read must not leave a
+	// ledger or payment row behind.
+	accountNumber, err := s.openAccountNumber(payoutMethod)
+	if err != nil {
+		return nil, err
+	}
+
 	// 5. Generate idempotency key if not provided (must happen BEFORE ledger creation)
 	idempotencyKey := req.IdempotencyKey
 	if idempotencyKey == "" {
@@ -668,9 +709,7 @@ func (s *payoutService) RequestWithdrawal(ctx context.Context, hostID uuid.UUID,
 		transferReq.BeneficiaryName = *payoutMethod.BeneficiaryName
 	}
 	if payoutMethod.Type == models.PayoutMethodBank {
-		if payoutMethod.AccountNumberEncrypted != nil {
-			transferReq.AccountNumber = *payoutMethod.AccountNumberEncrypted
-		}
+		transferReq.AccountNumber = accountNumber
 		if payoutMethod.IFSC != nil {
 			transferReq.IFSC = *payoutMethod.IFSC
 		}
@@ -1099,16 +1138,10 @@ func (s *payoutService) ReconcilePendingPayouts(ctx context.Context) (ReconcileR
 func (s *payoutService) AddAdminPayoutMethod(ctx context.Context, req AddPayoutMethodRequest) (*models.PayoutMethod, error) {
 	fmt.Printf("[PAYOUT] AddAdminPayoutMethod: type=%s\n", req.Type)
 
-	// Mask + encrypt account number for bank type
-	var lastFour *string
-	var encrypted *string
-	if req.Type == models.PayoutMethodBank && req.AccountNumber != nil {
-		num := *req.AccountNumber
-		if len(num) >= 4 {
-			l4 := num[len(num)-4:]
-			lastFour = &l4
-		}
-		encrypted = req.AccountNumber
+	// The number itself is never stored: last 4 for display, the rest encrypted.
+	lastFour, encrypted, err := s.sealAccountNumber(req)
+	if err != nil {
+		return nil, err
 	}
 
 	// Check if admin already has a payout method
@@ -1253,6 +1286,11 @@ func (s *payoutService) RequestAdminWithdrawal(ctx context.Context, req Withdraw
 		return nil, errors.New("no payout method found")
 	}
 
+	accountNumber, err := s.openAccountNumber(payoutMethod)
+	if err != nil {
+		return nil, err
+	}
+
 	// 4. Create withdrawal ledger entry (immutable record)
 	fmt.Printf("[PAYOUT] Creating admin withdrawal ledger entry: accountID=%s, amount=%d\n", account.ID, req.AmountCents)
 
@@ -1335,9 +1373,7 @@ func (s *payoutService) RequestAdminWithdrawal(ctx context.Context, req Withdraw
 		transferReq.BeneficiaryName = *payoutMethod.BeneficiaryName
 	}
 	if payoutMethod.Type == models.PayoutMethodBank {
-		if payoutMethod.AccountNumberEncrypted != nil {
-			transferReq.AccountNumber = *payoutMethod.AccountNumberEncrypted
-		}
+		transferReq.AccountNumber = accountNumber
 		if payoutMethod.IFSC != nil {
 			transferReq.IFSC = *payoutMethod.IFSC
 		}

@@ -134,6 +134,8 @@ func (c *BookingController) RegisterRoutes(r chi.Router) {
 		r.Post("/", c.CreateBooking)
 		r.Post("/{bookingID}/confirm", c.ConfirmBooking)
 		r.Post("/{bookingID}/cancel", c.CancelBooking)
+		r.Post("/{bookingID}/upi/paid", c.ClaimUPIPayment)
+		r.Post("/{bookingID}/upi/refund", c.ConfirmUPIRefund)
 		r.Get("/{bookingID}", c.GetBooking)
 		r.Get("/user/{userID}", c.GetUserBookings)
 		r.Post("/{bookingID}/ticket-notification", c.SendTicketNotification)
@@ -243,6 +245,8 @@ type CreateBookingRequest struct {
 	// CouponCode is an optional comp code that waives the booking to free.
 	Passkey    string `json:"passkey,omitempty"`
 	CouponCode string `json:"coupon_code,omitempty"`
+	// DirectUPI: the client can show the "pay the host" step.
+	DirectUPI bool `json:"direct_upi,omitempty"`
 	// UTM is the ad tags of the link the guest arrived from (web only).
 	UTM *repository.UTM `json:"utm,omitempty"`
 	// PromoterRef is the code of the promoter link the guest last opened
@@ -264,6 +268,7 @@ func (c *BookingController) CreateBooking(w http.ResponseWriter, r *http.Request
 		PriceTierID:    req.PriceTierID,
 		Passkey:        req.Passkey,
 		CouponCode:     req.CouponCode,
+		DirectUPI:      req.DirectUPI,
 		// Confirm in the same transaction so a paid booking can't get stuck at
 		// `pending` if the separate confirm call fails. Notify the guest as before.
 		AutoConfirm: true,
@@ -294,6 +299,11 @@ func (c *BookingController) CreateBooking(w http.ResponseWriter, r *http.Request
 	}
 
 	booking, err := c.bookingService.CreateBooking(r.Context(), buyerID, svcReq)
+	var coded *service.ProError
+	if errors.As(err, &coded) {
+		respondPro(w, err)
+		return
+	}
 	if err != nil {
 		switch err.Error() {
 		case "insufficient wallet balance; please top up first":
@@ -302,7 +312,7 @@ func (c *BookingController) CreateBooking(w http.ResponseWriter, r *http.Request
 			RespondError(w, http.StatusNotFound, err.Error())
 		case "event capacity exceeded", "this ticket type is sold out", "this coupon has reached its redemption limit":
 			RespondError(w, http.StatusConflict, err.Error())
-		case "your account is blocked due to suspicious activity":
+		case "your account is blocked due to suspicious activity", service.ErrHostCannotSell.Error(), service.ErrDirectUPI.Error():
 			RespondError(w, http.StatusForbidden, err.Error())
 		case "invalid passkey":
 			// Throttle wrong-passkey attempts per IP+event too — otherwise
@@ -383,12 +393,70 @@ func (c *BookingController) ConfirmBooking(w http.ResponseWriter, r *http.Reques
 	}
 
 	booking, err := c.bookingService.ConfirmBooking(r.Context(), bookingID)
+	if errors.Is(err, service.ErrDirectUPI) {
+		RespondError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if err != nil {
 		RespondError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	RespondSuccess(w, http.StatusOK, booking)
+}
+
+// ClaimUPIPayment is the guest saying they paid the host.
+func (c *BookingController) ClaimUPIPayment(w http.ResponseWriter, r *http.Request) {
+	bookingID, ok := pathUUID(w, r, "bookingID")
+	if !ok {
+		return
+	}
+	userID, err := c.callerUserID(r)
+	if err != nil {
+		RespondError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	var body struct {
+		Reference string `json:"reference"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	b, err := c.bookingService.ClaimUPIPayment(r.Context(), userID, bookingID, body.Reference)
+	if err != nil {
+		respondPro(w, err)
+		return
+	}
+	RespondSuccess(w, http.StatusOK, b)
+}
+
+// ConfirmUPIRefund is the guest saying whether the host's refund arrived.
+func (c *BookingController) ConfirmUPIRefund(w http.ResponseWriter, r *http.Request) {
+	bookingID, ok := pathUUID(w, r, "bookingID")
+	if !ok {
+		return
+	}
+	userID, err := c.callerUserID(r)
+	if err != nil {
+		RespondError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	var body struct {
+		Received *bool `json:"received"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	if body.Received == nil {
+		RespondError(w, http.StatusBadRequest, "received is required")
+		return
+	}
+	b, err := c.bookingService.ConfirmUPIRefund(r.Context(), userID, bookingID, *body.Received)
+	if err != nil {
+		respondPro(w, err)
+		return
+	}
+	RespondSuccess(w, http.StatusOK, b)
 }
 
 func (c *BookingController) CancelBooking(w http.ResponseWriter, r *http.Request) {

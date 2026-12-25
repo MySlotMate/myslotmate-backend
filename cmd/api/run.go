@@ -232,6 +232,28 @@ func main() {
 		reminderScheduler.Start(5 * time.Minute)
 	}
 
+	// WhatsApp tickets the guest's browser never sent. Each is claimed in the
+	// database first, so restarts and extra instances are safe.
+	ticketStop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+				if n, err := bookingService.SendMissedTickets(ctx); err != nil {
+					log.Printf("[BOOKING] missed WhatsApp tickets: %v", err)
+				} else if n > 0 {
+					log.Printf("[BOOKING] missed WhatsApp tickets sent: %d", n)
+				}
+				cancel()
+			case <-ticketStop:
+				return
+			}
+		}
+	}()
+
 	// Monthly-pass expiry reminders: once an hour, message guests whose pass
 	// ends within 5 days and still has sessions on it. Each pass is reminded
 	// once (claimed in the database), so restarts and extra instances are safe.
@@ -288,14 +310,15 @@ func main() {
 
 	// Event Boost: host requests, admin proposals, commission while live.
 	boostService := service.NewBoostService(dbConn, eventRepo, eventPriceTierRepo, hostRepo, userRepo, eventService,
-		newBoostMailer(cfg), cfg.AdminEmail, cfg.FrontendBaseURL)
+		newBoostMailer(cfg, notifService), cfg.AdminEmail, cfg.FrontendBaseURL)
 	go boostService.RunAutoEnd(ctx, 15*time.Minute)
 	go bookingService.RunUPITimers(ctx)
 	boostController := controller.NewBoostController(boostService, userRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
 	promoterController := controller.NewPromoterController(promoterService, userRepo, hostRepo, fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
 	hostController.WithHostRoutes(promoterController)
 	hostController.WithHostRoutes(boostController).WithPremium(boostService.IsPremium)
-	webhookController := controller.NewWebhookController(payoutService, userService, payoutProvider, paymentProvider).WithBoost(boostService).WithPro(proService)
+	webhookController := controller.NewWebhookController(payoutService, userService, payoutProvider, paymentProvider).WithBoost(boostService).WithPro(proService).
+		WithKapso(repository.NewWhatsappMessageRepository(dbConn), cfg.Kapso.WebhookSecret)
 	supportController := controller.NewSupportController(supportService, uploadService)
 	uploadController := controller.NewUploadController(uploadService).
 		WithAuth(fbApp.Auth, cfg.AdminAuth.JWTSecret, cfg.AdminEmail)
@@ -426,6 +449,7 @@ func main() {
 	log.Println("shutting down server...")
 
 	close(passReminderStop)
+	close(ticketStop)
 
 	// Stop reminder scheduler
 	if reminderScheduler != nil {
@@ -555,11 +579,25 @@ func initializeNotificationService(
 		bookingRepo,
 		eventRepo,
 		userRepo,
+		recordWhatsapp(repository.NewWhatsappMessageRepository(db)),
 	)
 
 	svc.FrontendBaseURL = frontendBaseURL
 	log.Println("✓ Notification service initialized (Twilio with Email)")
 	return svc, nil
+}
+
+// recordWhatsapp stores each WhatsApp send, so Kapso's later delivery report can
+// be matched to it. Best effort: a message that can't be recorded still goes out.
+func recordWhatsapp(repo repository.WhatsappMessageRepository) func(context.Context, notification.SendResult) {
+	return func(ctx context.Context, r notification.SendResult) {
+		if r.MessageID == "" && r.Err == nil {
+			return
+		}
+		if err := repo.RecordSend(ctx, r.MessageID, r.Kind, r.BookingID, r.Err); err != nil {
+			log.Printf("[WHATSAPP] record %s message: %v", r.Kind, err)
+		}
+	}
 }
 
 // initializeReminderScheduler creates and returns a configured reminder scheduler
@@ -612,11 +650,11 @@ func (m boostMailer) BoostPaymentWhatsApp(ctx context.Context, phone string, par
 		[]notification.TemplateComponent{{Type: "body", Parameters: ps}})
 }
 
-func newBoostMailer(cfg *config.Config) boostMailer {
+func newBoostMailer(cfg *config.Config, notif notification.NotificationService) boostMailer {
 	m := boostMailer{svc: notification.NewEmailService(&cfg.SMTP), template: cfg.Kapso.BoostPaymentTemplateName,
 		templateLang: cfg.Kapso.BoostPaymentTemplateLang}
-	if cfg.Kapso.APIKey != "" && cfg.Kapso.PhoneNumberID != "" {
-		m.kapso = notification.NewKapsoClient(cfg.Kapso.APIKey, cfg.Kapso.PhoneNumberID)
+	if notif != nil {
+		m.kapso = notif.GetKapsoClient()
 	}
 	return m
 }

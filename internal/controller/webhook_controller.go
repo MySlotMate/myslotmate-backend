@@ -13,6 +13,7 @@ import (
 	"myslotmate-backend/internal/lib/payment"
 	"myslotmate-backend/internal/lib/payout"
 	"myslotmate-backend/internal/models"
+	"myslotmate-backend/internal/repository"
 	"myslotmate-backend/internal/service"
 
 	"github.com/go-chi/chi/v5"
@@ -27,6 +28,8 @@ type WebhookController struct {
 	paymentProvider payment.Provider
 	boosts          *service.BoostService // Boost ad budget payments; nil = none
 	pro             *service.ProService   // Pro plan payments; nil = none
+	whatsapp        repository.WhatsappMessageRepository
+	kapsoSecret     string // empty = delivery reports are refused
 }
 
 // WithPro routes Pro plan payments to the Pro service before the wallet.
@@ -63,6 +66,7 @@ func (c *WebhookController) RegisterRoutes(r chi.Router) {
 	r.Route("/webhooks", func(r chi.Router) {
 		r.Post("/payout", c.HandlePayoutWebhook)
 		r.Post("/payment", c.HandlePaymentWebhook)
+		r.Post("/kapso", c.HandleKapsoWebhook)
 	})
 }
 

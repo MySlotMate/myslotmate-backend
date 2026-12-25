@@ -18,6 +18,7 @@ require (
 	github.com/ledongthuc/pdf v0.0.0-20250511090121-5959a4027728
 	github.com/lib/pq v1.11.2
 	github.com/pinecone-io/go-pinecone/v4 v4.1.4
+	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/teambition/rrule-go v1.8.2
 	github.com/twilio/twilio-go v1.30.4
 	github.com/xuri/excelize/v2 v2.11.0

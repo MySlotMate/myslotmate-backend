@@ -100,14 +100,27 @@ type PineconeConfig struct {
 
 // KapsoConfig holds Kapso AI WhatsApp notifications settings.
 type KapsoConfig struct {
-	APIKey                string
-	PhoneNumberID         string
-	TicketTemplateName    string
-	TicketTemplateLang    string
-	ReminderTemplateName  string
-	ReminderTemplateLang  string
-	HostAlertTemplateName string
-	HostAlertTemplateLang string
+	APIKey               string
+	PhoneNumberID        string
+	TicketTemplateName   string
+	TicketTemplateLang   string
+	ReminderTemplateName string
+	ReminderTemplateLang string
+	// ReminderTemplateParams names the reminder template's three variables
+	// (guest, event, time) in order. Empty = the template uses {{1}} {{2}} {{3}}.
+	ReminderTemplateParams []string
+	// WebhookSecret signs Kapso's delivery reports (POST /webhooks/kapso).
+	WebhookSecret string
+	// Messages we start ourselves need an approved template; a plain text only
+	// arrives if the person messaged us in the last 24 hours.
+	PassConfirmTemplateName  string // name, event_name, sessions, valid_until
+	PassConfirmTemplateLang  string
+	PassExpiringTemplateName string // name, event_name, sessions, valid_until, link
+	PassExpiringTemplateLang string
+	AnnouncementTemplateName string // name, event_name, message
+	AnnouncementTemplateLang string
+	HostAlertTemplateName    string
+	HostAlertTemplateLang    string
 	// Boost budget payment links on WhatsApp. Empty name = email only. The
 	// approved template takes named body parameters name, event_name,
 	// amount, link and expires.
@@ -270,6 +283,14 @@ func Load() (*Config, error) {
 			TicketTemplateLang:        getEnv("KAPSO_TICKET_TEMPLATE_LANG", "en_US"),
 			ReminderTemplateName:      getEnv("KAPSO_REMINDER_TEMPLATE_NAME", "event_reminder"),
 			ReminderTemplateLang:      getEnv("KAPSO_REMINDER_TEMPLATE_LANG", "en_US"),
+			ReminderTemplateParams:    splitList(getEnv("KAPSO_REMINDER_TEMPLATE_PARAMS", "")),
+			WebhookSecret:             getEnv("KAPSO_WEBHOOK_SECRET", ""),
+			PassConfirmTemplateName:   getEnv("KAPSO_PASS_CONFIRM_TEMPLATE_NAME", "pass_confirmation"),
+			PassConfirmTemplateLang:   getEnv("KAPSO_PASS_CONFIRM_TEMPLATE_LANG", "en_US"),
+			PassExpiringTemplateName:  getEnv("KAPSO_PASS_EXPIRING_TEMPLATE_NAME", "pass_expiring"),
+			PassExpiringTemplateLang:  getEnv("KAPSO_PASS_EXPIRING_TEMPLATE_LANG", "en_US"),
+			AnnouncementTemplateName:  getEnv("KAPSO_ANNOUNCEMENT_TEMPLATE_NAME", "event_announcement"),
+			AnnouncementTemplateLang:  getEnv("KAPSO_ANNOUNCEMENT_TEMPLATE_LANG", "en_US"),
 			HostAlertTemplateName:     getEnv("KAPSO_HOST_ALERT_TEMPLATE_NAME", "host_application_alert"),
 			HostAlertTemplateLang:     getEnv("KAPSO_HOST_ALERT_TEMPLATE_LANG", "en_US"),
 			BoostPaymentTemplateName:  getEnv("KAPSO_BOOST_PAYMENT_TEMPLATE_NAME", ""),
@@ -359,4 +380,15 @@ func loadPublicKey(filePath string) string {
 
 	fmt.Printf("[CONFIG] Warning: could not load Cashfree public key from %s or alternative paths\n", filePath)
 	return ""
+}
+
+// splitList reads a comma-separated setting; empty gives nil.
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

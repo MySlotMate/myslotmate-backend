@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"myslotmate-backend/internal/models"
 	"time"
 
@@ -42,7 +43,19 @@ type BookingRepository interface {
 	MarkEmailNotificationSent(ctx context.Context, id uuid.UUID) error
 	MarkEmailReminderNotificationSent(ctx context.Context, id uuid.UUID) error
 	MarkWhatsappReminderNotificationSent(ctx context.Context, id uuid.UUID) error
-	ListPendingReminderNotifications(ctx context.Context, limit int) ([]*models.Booking, error)
+	// ClaimWhatsappReminder and ReleaseWhatsappReminder are the reminder twins of
+	// the two ticket calls above: one server sends, a failed send is given back.
+	ClaimWhatsappReminder(ctx context.Context, id uuid.UUID) (bool, error)
+	ReleaseWhatsappReminder(ctx context.Context, id uuid.UUID) error
+	// ListPendingReminderNotifications returns bookings whose session starts
+	// within the given time and still lack a reminder, soonest first.
+	ListPendingReminderNotifications(ctx context.Context, within time.Duration, limit int) ([]*models.Booking, error)
+	// ListMissedWhatsappTickets returns recent guest bookings for upcoming
+	// sessions whose WhatsApp ticket never went out.
+	ListMissedWhatsappTickets(ctx context.Context, limit int) ([]*models.Booking, error)
+	// GetWhatsappPhone is the number to message a guest on: their account's
+	// phone, else the WhatsApp or contact number they gave as an attendee.
+	GetWhatsappPhone(ctx context.Context, userID uuid.UUID) (string, error)
 	GetOccupancyForEvents(ctx context.Context, eventIDs []uuid.UUID, since time.Time) (map[uuid.UUID]map[string]int, error)
 	// GetHostEarningsBreakdown computes the host's earnings from the bookings
 	// table — the authoritative source. Cancelled / refunded bookings are
@@ -542,16 +555,66 @@ func (r *postgresBookingRepository) MarkEmailReminderNotificationSent(ctx contex
 	return err
 }
 
-func (r *postgresBookingRepository) ListPendingReminderNotifications(ctx context.Context, limit int) ([]*models.Booking, error) {
+// ClaimWhatsappReminder marks the reminder sent and reports whether this caller
+// did it, so two running servers (as during a deploy) can't both send it.
+func (r *postgresBookingRepository) ClaimWhatsappReminder(ctx context.Context, id uuid.UUID) (bool, error) {
+	res, err := r.db.ExecContext(ctx, `UPDATE bookings SET reminder_notification_sent_whatsapp = true, reminder_whatsapp_sent_at = NOW()
+		WHERE id = $1 AND reminder_notification_sent_whatsapp IS NOT TRUE
+		  AND `+fmt.Sprintf(whatsappTriesLeft, WhatsappKindReminder), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func (r *postgresBookingRepository) ReleaseWhatsappReminder(ctx context.Context, id uuid.UUID) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE bookings SET reminder_notification_sent_whatsapp = false, reminder_whatsapp_sent_at = NULL WHERE id = $1`, id)
+	return err
+}
+
+// whatsappTriesLeft stops retrying a booking's message after 3 failures, so a
+// number that isn't on WhatsApp isn't messaged every few minutes.
+const whatsappTriesLeft = `(SELECT count(*) FROM whatsapp_messages m
+		WHERE m.booking_id = bookings.id AND m.kind = '%s' AND m.status = 'failed') < 3`
+
+func (r *postgresBookingRepository) ListPendingReminderNotifications(ctx context.Context, within time.Duration, limit int) ([]*models.Booking, error) {
 	// Select bookings where AT LEAST ONE channel reminder is still unsent.
 	// Gating on email alone caused WhatsApp to be re-sent on every tick for
 	// users without an email (the email send fails before the email flag is set).
+	//
+	// Only sessions about to start are read. Without that, old bookings that
+	// never got a reminder filled the limit and new ones were never reached.
 	query := `SELECT ` + bookingColumns + `
 		FROM bookings
 		WHERE status IN ('pending', 'confirmed')
-		  AND (reminder_notification_sent_email = false OR reminder_notification_sent_whatsapp = false)
+		  AND occurrence_date > now() AND occurrence_date <= now() + make_interval(secs => $1)
+		  AND (reminder_notification_sent_email = false
+		    OR (reminder_notification_sent_whatsapp = false AND ` + fmt.Sprintf(whatsappTriesLeft, WhatsappKindReminder) + `))
 		  -- no "see you soon" for a seat the host hasn't confirmed payment for
 		  AND NOT (status = 'pending' AND EXISTS (SELECT 1 FROM upi_payments p WHERE p.booking_id = bookings.id))
+		ORDER BY occurrence_date, id
+		LIMIT $2`
+	rows, err := r.db.QueryContext(ctx, query, within.Seconds(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanBookingRows(rows)
+}
+
+func (r *postgresBookingRepository) ListMissedWhatsappTickets(ctx context.Context, limit int) ([]*models.Booking, error) {
+	// The guest's own page sends the ticket within seconds, so 5 quiet minutes
+	// mean it didn't. Walk-ins and imports are left out: the host decides there.
+	query := `SELECT ` + bookingColumns + `
+		FROM bookings
+		WHERE status = 'confirmed' AND source = 'online' AND notification_sent_whatsapp = false
+		  AND occurrence_date > now()
+		  AND created_at > now() - interval '3 days' AND updated_at < now() - interval '5 minutes'
+		  AND ` + fmt.Sprintf(whatsappTriesLeft, WhatsappKindTicket) + `
+		  AND EXISTS (SELECT 1 FROM users u LEFT JOIN attendee_profiles ap ON ap.user_id = u.id
+		      WHERE u.id = bookings.user_id AND ` + whatsappPhone + ` IS NOT NULL)
+		ORDER BY occurrence_date, id
 		LIMIT $1`
 	rows, err := r.db.QueryContext(ctx, query, limit)
 	if err != nil {
@@ -559,6 +622,18 @@ func (r *postgresBookingRepository) ListPendingReminderNotifications(ctx context
 	}
 	defer rows.Close()
 	return scanBookingRows(rows)
+}
+
+const whatsappPhone = `COALESCE(NULLIF(trim(u.phn_number), ''), NULLIF(trim(ap.whatsapp_number), ''), NULLIF(trim(ap.contact_number), ''))`
+
+func (r *postgresBookingRepository) GetWhatsappPhone(ctx context.Context, userID uuid.UUID) (string, error) {
+	var phone sql.NullString
+	err := r.db.QueryRowContext(ctx, `SELECT `+whatsappPhone+`
+		FROM users u LEFT JOIN attendee_profiles ap ON ap.user_id = u.id WHERE u.id = $1`, userID).Scan(&phone)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return phone.String, err
 }
 
 func (r *postgresBookingRepository) MarkEmailNotificationSent(ctx context.Context, id uuid.UUID) error {

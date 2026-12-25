@@ -455,8 +455,13 @@ func (s *passService) sendPassConfirmationAsync(pass *models.UserPass, evt *mode
 			fmt.Printf("[PASS] confirmation: user lookup failed for pass %s: %v\n", pass.ID, err)
 			return
 		}
+		phone, err := s.bookingRepo.GetWhatsappPhone(ctx, user.ID)
+		if err != nil {
+			fmt.Printf("[PASS] confirmation: phone lookup failed for pass %s: %v\n", pass.ID, err)
+			return
+		}
 		if err := s.notifier.SendPassConfirmationWhatsapp(
-			ctx, user.PhnNumber, user.Name, evt.Title, sessions, pass.ValidUntil,
+			ctx, phone, user.Name, evt.Title, sessions, pass.ValidUntil,
 		); err != nil {
 			fmt.Printf("[PASS] confirmation: WhatsApp send failed for pass %s: %v\n", pass.ID, err)
 		}
@@ -497,8 +502,13 @@ func (s *passService) SendExpiryReminders(ctx context.Context) (int, error) {
 		if limited {
 			sessionsLeft = left
 		}
+		phone, err := s.bookingRepo.GetWhatsappPhone(ctx, user.ID)
+		if err != nil {
+			fmt.Printf("[PASS] expiry reminder: phone lookup failed for pass %s: %v\n", p.ID, err)
+			continue
+		}
 		if err := s.notifier.SendPassExpiringWhatsapp(
-			ctx, user.PhnNumber, user.Name, evt.Title, evt.Slug, sessionsLeft, p.ValidUntil,
+			ctx, phone, user.Name, evt.Title, evt.Slug, sessionsLeft, p.ValidUntil,
 		); err != nil {
 			fmt.Printf("[PASS] expiry reminder failed for pass %s: %v\n", p.ID, err)
 			continue

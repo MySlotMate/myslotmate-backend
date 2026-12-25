@@ -30,6 +30,7 @@ import (
 // bookings, so an unauthenticated body-supplied host_id would be a mass-booking
 // vandalism tool against any host's events.
 type BookingImportController struct {
+	pro           *service.ProService // guest list uploads need Pro; nil = no lock
 	importService service.BookingImportService
 	userRepo      repository.UserRepository
 	hostRepo      repository.HostRepository
@@ -51,6 +52,12 @@ func NewBookingImportController(
 		firebaseAuth:  fa,
 		jwtSecret:     jwtSecret,
 	}
+}
+
+// WithPro locks guest list uploads behind the host's Pro plan.
+func (c *BookingImportController) WithPro(p *service.ProService) *BookingImportController {
+	c.pro = p
+	return c
 }
 
 func (c *BookingImportController) RegisterRoutes(r chi.Router) {
@@ -159,6 +166,9 @@ func (c *BookingImportController) Upload(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if !allowPro(w, r, c.pro, hostID, service.ProGuestUpload) {
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxImportUpload)
 	if err := r.ParseMultipartForm(maxImportUpload); err != nil {
 		RespondError(w, http.StatusBadRequest, "file is too large or the upload is malformed (limit 5MB)")

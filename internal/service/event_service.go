@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"myslotmate-backend/internal/lib/gststate"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -114,6 +115,9 @@ type EventCreateRequest struct {
 	PasskeyGrantsFree bool                      `json:"passkey_grants_free"`
 
 	MonthlyPass *MonthlyPassInput `json:"monthly_pass,omitempty"`
+
+	// Where guests pay; omitted keeps it (through Myslotmate on a new event).
+	PaymentMode *models.PaymentMode `json:"payment_mode,omitempty"`
 }
 
 // MonthlyPassInput is the host's pass configuration. Omitted (nil) leaves the
@@ -209,6 +213,9 @@ type EventUpdateRequest struct {
 	PasskeyGrantsFree *bool                     `json:"passkey_grants_free,omitempty"`
 
 	MonthlyPass *MonthlyPassInput `json:"monthly_pass,omitempty"`
+
+	// Where guests pay; omitted keeps it (through Myslotmate on a new event).
+	PaymentMode *models.PaymentMode `json:"payment_mode,omitempty"`
 }
 
 type eventService struct {
@@ -221,6 +228,7 @@ type eventService struct {
 	dispatcher     *event.Dispatcher
 	bookingService BookingService
 	hostRepo       repository.HostRepository // the event owner's approval decides the free-host rules
+	upi            *UPIService               // nil: no event can use direct UPI
 }
 
 var ErrInvalidEventMood = errors.New("invalid event mood")
@@ -244,6 +252,7 @@ func NewEventService(
 	d *event.Dispatcher,
 	bs BookingService,
 	hr repository.HostRepository,
+	upi *UPIService,
 ) EventService {
 	return &eventService{
 		eventRepo:      er,
@@ -255,6 +264,7 @@ func NewEventService(
 		dispatcher:     d,
 		bookingService: bs,
 		hostRepo:       hr,
+		upi:            upi,
 	}
 }
 
@@ -395,6 +405,9 @@ func (s *eventService) CreateEvent(ctx context.Context, hostID uuid.UUID, req Ev
 	}
 
 	if err := applyMonthlyPass(newEvent, req.MonthlyPass); err != nil {
+		return nil, err
+	}
+	if err := s.applyPaymentMode(ctx, nil, newEvent, req.PaymentMode, hostID); err != nil {
 		return nil, err
 	}
 	applyPrivacyInvariants(newEvent)
@@ -693,6 +706,9 @@ func (s *eventService) UpdateEvent(ctx context.Context, eventID uuid.UUID, hostI
 	if err := applyMonthlyPass(evt, req.MonthlyPass); err != nil {
 		return nil, err
 	}
+	if err := s.applyPaymentMode(ctx, &before, evt, req.PaymentMode, hostID); err != nil {
+		return nil, err
+	}
 	applyPrivacyInvariants(evt)
 	if err := validatePrivacyConfig(evt); err != nil {
 		return nil, err
@@ -740,6 +756,23 @@ func (s *eventService) UpdateEvent(ctx context.Context, eventID uuid.UUID, hostI
 	return evt, nil
 }
 
+// applyPaymentMode sets where guests pay and checks the event may use it.
+func (s *eventService) applyPaymentMode(ctx context.Context, before, evt *models.Event, mode *models.PaymentMode, caller uuid.UUID) error {
+	if mode != nil {
+		if *mode != models.PaymentModePlatform && *mode != models.PaymentModeUPI {
+			return &ProError{http.StatusBadRequest, "invalid_payment_mode", "Choose how guests pay."}
+		}
+		evt.PaymentMode = *mode
+	}
+	if s.upi == nil {
+		if paidByUPI(evt) && !paidByUPI(before) {
+			return errors.New("direct UPI is not available")
+		}
+		return nil
+	}
+	return s.upi.checkEvent(ctx, before, evt, caller)
+}
+
 // DeleteEvent hard-deletes an event. Allowed only when there are no active
 // (pending/confirmed) bookings left — the host must CancelEvent first to
 // refund those, OR wait until every booking is in a terminal state. This
@@ -772,6 +805,14 @@ func (s *eventService) DeleteEvent(ctx context.Context, eventID uuid.UUID, hostI
 	}
 	if active > 0 {
 		return fmt.Errorf("cannot delete event: %d active booking(s) — cancel the event first so attendees are refunded, then delete it", active)
+	}
+
+	// Deleting takes the bookings with it, and so the only record that the host
+	// still has to send a guest's direct UPI payment back.
+	if due, err := s.bookingRepo.HasUPIRefundDue(ctx, eventID); err != nil {
+		return err
+	} else if due {
+		return &ProError{http.StatusConflict, "refunds_due", "Some guests are still owed a refund. You can delete this event once they have their money back."}
 	}
 
 	if err := s.eventRepo.Delete(ctx, eventID); err != nil {
@@ -1103,7 +1144,7 @@ func (s *eventService) PublishEvent(ctx context.Context, eventID uuid.UUID, host
 	if evt.Status != models.EventStatusDraft {
 		return evt, nil
 	}
-	if err := s.checkFreeHostGoingLive(ctx, evt.HostID, evt.ID); err != nil {
+	if err := s.checkPublishable(ctx, evt); err != nil {
 		return nil, err
 	}
 	if err := s.eventRepo.UpdateStatus(ctx, eventID, models.EventStatusLive); err != nil {
@@ -1200,7 +1241,7 @@ func (s *eventService) ResumeEvent(ctx context.Context, eventID uuid.UUID, hostI
 	}
 
 	if evt.Status != models.EventStatusLive {
-		if err := s.checkFreeHostGoingLive(ctx, evt.HostID, evt.ID); err != nil {
+		if err := s.checkPublishable(ctx, evt); err != nil {
 			return nil, err
 		}
 	}
@@ -1257,10 +1298,15 @@ func (s *eventService) GetEventAttendees(ctx context.Context, eventID uuid.UUID,
 		if perr != nil {
 			return nil, perr
 		}
+		bookings := make([]*models.Booking, 0, len(attendees))
 		for _, a := range attendees {
 			if p, ok := profiles[a.UserID]; ok {
 				a.AttendeeProfile = p
 			}
+			bookings = append(bookings, &a.Booking)
+		}
+		if err := s.bookingRepo.AttachUPIPayments(ctx, bookings...); err != nil {
+			return nil, err
 		}
 	}
 

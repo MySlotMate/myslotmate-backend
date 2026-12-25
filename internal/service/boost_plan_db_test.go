@@ -24,7 +24,13 @@ import (
 // Skipped unless TEST_DATABASE_URL is set. Every fixture uses fresh ids, so
 // it can run on a shared scratch database.
 
-type fakeRazorpay struct{ links int }
+type fakeRazorpay struct {
+	links     int
+	plans     int
+	subs      []payment.SubscriptionRequest
+	cancelled map[string]int
+	refuse    bool // CancelSubscription fails
+}
 
 func (f *fakeRazorpay) CreateOrder(_ context.Context, r payment.OrderRequest) (*payment.OrderResponse, error) {
 	return &payment.OrderResponse{OrderID: "order_" + uuid.NewString()[:12], AmountCents: r.AmountCents, Currency: "INR"}, nil
@@ -37,6 +43,26 @@ func (f *fakeRazorpay) CreatePaymentLink(_ context.Context, r payment.PaymentLin
 	f.links++
 	return &payment.PaymentLinkResponse{ID: "plink_" + uuid.NewString()[:12], ShortURL: "https://rzp.io/x", Status: "created"}, nil
 }
+
+func (f *fakeRazorpay) CreatePlan(_ context.Context, _ payment.PlanRequest) (string, error) {
+	f.plans++
+	return "plan_" + uuid.NewString()[:12], nil
+}
+func (f *fakeRazorpay) CreateSubscription(_ context.Context, r payment.SubscriptionRequest) (string, error) {
+	f.subs = append(f.subs, r)
+	return "sub_" + uuid.NewString()[:12], nil
+}
+func (f *fakeRazorpay) CancelSubscription(_ context.Context, id string) error {
+	if f.refuse {
+		return errors.New("gateway down")
+	}
+	if f.cancelled == nil {
+		f.cancelled = map[string]int{}
+	}
+	f.cancelled[id]++
+	return nil
+}
+func (f *fakeRazorpay) VerifySubscriptionSignature(_, _, sig string) bool { return sig == "good" }
 
 type boostFixture struct {
 	db      *sql.DB

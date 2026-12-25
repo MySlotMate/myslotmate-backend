@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +30,16 @@ type BookingService interface {
 	CancelBookingByHost(ctx context.Context, bookingID uuid.UUID) (*models.Booking, error)
 	GetUserBookings(ctx context.Context, userID uuid.UUID) ([]*models.Booking, error)
 	GetBooking(ctx context.Context, bookingID uuid.UUID) (*models.Booking, error)
+	// Direct UPI — see booking_upi.go.
+	ClaimUPIPayment(ctx context.Context, userID, bookingID uuid.UUID, reference string) (*models.Booking, error)
+	AnswerUPIPayment(ctx context.Context, userID, bookingID uuid.UUID, received bool) (*models.Booking, error)
+	ListHostUPIPayments(ctx context.Context, userID uuid.UUID) (*UPIPayments, error)
+	RefundUPIPayment(ctx context.Context, userID, bookingID uuid.UUID, reference string) (*models.Booking, error)
+	DisputeUPIRefund(ctx context.Context, userID, bookingID uuid.UUID) (*models.Booking, error)
+	ConfirmUPIRefund(ctx context.Context, userID, bookingID uuid.UUID, received bool) (*models.Booking, error)
+	AdminListUPIPayments(ctx context.Context) ([]AdminUPIPayment, error)
+	AdminDecideUPIRefund(ctx context.Context, admin string, bookingID uuid.UUID, outcome, note string) error
+	RunUPITimers(ctx context.Context)
 	SendTicketNotification(ctx context.Context, bookingID uuid.UUID, fileName string, pdfBytes []byte, auto bool) error
 	// VerifyScannedTicket judges a scanned ticket against the event and
 	// occurrence the host is currently manning, without changing anything.
@@ -138,6 +150,11 @@ type BookingCreateRequest struct {
 	// — see the note on BypassPasskey; the controller builds this struct field by
 	// field from a separate body type, so it is not reachable from JSON.
 	PaymentCollectedOffline bool
+
+	// DirectUPI means the caller can take the guest through paying the host's
+	// own UPI. Without it such an event is refused (ErrDirectUPI), so an app
+	// that doesn't know about it never shows a held seat as a booking.
+	DirectUPI bool
 
 	// Source records how the booking was made (models.BookingSource*). Empty
 	// defaults to "online". ImportJobID links a bulk-imported booking back to its
@@ -261,6 +278,20 @@ func (s *bookingService) CreateBooking(ctx context.Context, userID uuid.UUID, re
 	}
 	if evt == nil {
 		return nil, errors.New("event not found")
+	}
+
+	if req.DirectUPI && paidByUPI(evt) {
+		// A retry of the same request gets the seat it already holds.
+		held, err := s.upiBookingIDs(ctx, `SELECT p.booking_id FROM upi_payments p JOIN bookings b ON b.id = p.booking_id WHERE b.user_id = $1 AND b.idempotency_key = $2`, userID, idempotencyKey)
+		if err != nil {
+			return nil, err
+		}
+		if len(held) > 0 {
+			return s.GetBooking(ctx, held[0])
+		}
+		if err := s.dropHeldSeats(ctx, userID, evt.ID); err != nil {
+			return nil, err
+		}
 	}
 
 	// 3b. Attendee-details gate — if this event requires extra attendee details,
@@ -483,6 +514,35 @@ func (s *bookingService) CreateBooking(ctx context.Context, userID uuid.UUID, re
 		return nil, errors.New("user account not found")
 	}
 
+	// 7b. Direct UPI: the guest pays the host's own account, so from here on the
+	// booking moves no money (like a paid-offline one) and carries no fee. It
+	// only holds the seat until the host confirms the payment.
+	var directPayment *models.UPIPayment
+	if totalAmount > 0 && paidByUPI(evt) {
+		if !req.DirectUPI || req.PassID != nil || bookingSource(req.Source) != models.BookingSourceOnline {
+			return nil, ErrDirectUPI
+		}
+		if h, err := s.hostRepo.GetByID(ctx, evt.HostID); err != nil {
+			return nil, fmt.Errorf("host lookup failed: %w", err)
+		} else if h == nil || h.ApplicationStatus != models.HostApplicationApproved {
+			return nil, ErrHostCannotSell
+		}
+		if !occurrenceDate.After(time.Now()) {
+			return nil, upiErr(http.StatusConflict, "event_started", "This event has already started.")
+		}
+		if paused, err := s.upiPaused(ctx, evt.HostID); err != nil {
+			return nil, err
+		} else if paused {
+			return nil, upiErr(http.StatusConflict, "upi_paused", "This host can't take new bookings right now.")
+		}
+		if directPayment, err = s.hostUPI(ctx, evt.HostID); err != nil {
+			return nil, err
+		}
+		directPayment.AmountCents = totalAmount
+		totalAmount = 0
+		req.AutoConfirm = false
+	}
+
 	// 8. Platform & host accounts + fee split (paid events only). Each host may
 	// have its own platform_fee_percentage override (set by admin); it falls
 	// back to the global platform_settings default when unset.
@@ -500,6 +560,11 @@ func (s *bookingService) CreateBooking(ctx context.Context, userID uuid.UUID, re
 		host, err = s.hostRepo.GetByID(ctx, evt.HostID)
 		if err != nil {
 			return nil, fmt.Errorf("host lookup failed: %w", err)
+		}
+		// Only a verified host's event can take money, even one that was
+		// already live when the host lost approval.
+		if host == nil || host.ApplicationStatus != models.HostApplicationApproved {
+			return nil, ErrHostCannotSell
 		}
 		hostAccount, err = s.accountRepo.GetByOwner(ctx, models.AccountOwnerHost, host.ID)
 		if err != nil {
@@ -587,45 +652,8 @@ func (s *bookingService) CreateBooking(ctx context.Context, userID uuid.UUID, re
 	).Scan(&lockedCapacity, &venueStateCode); err != nil {
 		return nil, fmt.Errorf("booking: lock event: %w", err)
 	}
-	bookedNow, err := bookingTx.GetTotalBookedQuantityForOccurrence(ctx, req.EventID, occurrenceDate)
-	if err != nil {
+	if err := checkSeats(ctx, tx, req.EventID, occurrenceDate, req.Quantity, lockedCapacity, priceTierID); err != nil {
 		return nil, err
-	}
-	if bookedNow+req.Quantity > lockedCapacity {
-		return nil, errors.New("event capacity exceeded")
-	}
-
-	// ── Seat limit per ticket type (e.g. only 10 Gold seats) ──────────────
-	// Checked under the same event-row lock, so two guests cannot both take
-	// the last Gold seat. The limit is per session, like event capacity, and
-	// re-read here so a host changing it mid-flight is respected. A pass
-	// booking that records the basic ticket counts against that ticket too.
-	if priceTierID != nil {
-		var tierCapacity sql.NullInt64
-		if err := tx.QueryRowContext(ctx,
-			`SELECT capacity FROM event_price_tiers WHERE id = $1`, *priceTierID,
-		).Scan(&tierCapacity); err != nil {
-			return nil, fmt.Errorf("booking: read ticket limit: %w", err)
-		}
-		if tierCapacity.Valid {
-			var tierBooked int
-			if err := tx.QueryRowContext(ctx,
-				// Counted by ticket name, so seats booked on an older row of
-				// the same ticket type (before the host edited the event) count.
-				`SELECT COALESCE(SUM(b.quantity), 0)
-				   FROM bookings b
-				   JOIN event_price_tiers t ON t.id = b.price_tier_id
-				  WHERE b.event_id = $1 AND b.occurrence_date = $2
-				    AND b.status IN ('pending', 'confirmed')
-				    AND lower(trim(t.name)) = (SELECT lower(trim(name)) FROM event_price_tiers WHERE id = $3)`,
-				req.EventID, occurrenceDate, *priceTierID,
-			).Scan(&tierBooked); err != nil {
-				return nil, fmt.Errorf("booking: count ticket seats: %w", err)
-			}
-			if int64(tierBooked+req.Quantity) > tierCapacity.Int64 {
-				return nil, errors.New("this ticket type is sold out")
-			}
-		}
 	}
 
 	// ── Statutory tax lines (TCS/TDS) ────────────────────────────────────
@@ -716,6 +744,11 @@ func (s *bookingService) CreateBooking(ctx context.Context, userID uuid.UUID, re
 	}
 	if err := bookingTx.Create(ctx, newBooking); err != nil {
 		return nil, fmt.Errorf("failed to create booking: %w", err)
+	}
+	if directPayment != nil {
+		if err := startUPIPayment(ctx, tx, newBooking, directPayment); err != nil {
+			return nil, fmt.Errorf("booking: hold seat for UPI payment: %w", err)
+		}
 	}
 
 	// Atomically redeem the coupon inside the booking tx — the UPDATE guard
@@ -808,6 +841,55 @@ func (s *bookingService) CreateBooking(ctx context.Context, userID uuid.UUID, re
 	}
 
 	return newBooking, nil
+}
+
+var (
+	errEventFull     = errors.New("event capacity exceeded")
+	errTicketSoldOut = errors.New("this ticket type is sold out")
+)
+
+// checkSeats reports whether quantity more seats fit the session and, when a
+// ticket type is chosen, that type's own limit (e.g. only 10 Gold seats). Call
+// it with the event row locked, so two guests can't both take the last seat.
+// A pass booking that records the basic ticket counts against that ticket too.
+func checkSeats(ctx context.Context, tx *sql.Tx, eventID uuid.UUID, occurrence time.Time, quantity, capacity int, tierID *uuid.UUID) error {
+	booked, err := repository.NewBookingRepository(nil).WithTx(tx).GetTotalBookedQuantityForOccurrence(ctx, eventID, occurrence)
+	if err != nil {
+		return err
+	}
+	if booked+quantity > capacity {
+		return errEventFull
+	}
+	if tierID == nil {
+		return nil
+	}
+	var tierCapacity sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT capacity FROM event_price_tiers WHERE id = $1`, *tierID,
+	).Scan(&tierCapacity); err != nil {
+		return fmt.Errorf("booking: read ticket limit: %w", err)
+	}
+	if !tierCapacity.Valid {
+		return nil
+	}
+	var tierBooked int
+	if err := tx.QueryRowContext(ctx,
+		// Counted by ticket name, so seats booked on an older row of
+		// the same ticket type (before the host edited the event) count.
+		`SELECT COALESCE(SUM(b.quantity), 0)
+		   FROM bookings b
+		   JOIN event_price_tiers t ON t.id = b.price_tier_id
+		  WHERE b.event_id = $1 AND b.occurrence_date = $2
+		    AND b.status IN ('pending', 'confirmed')
+		    AND lower(trim(t.name)) = (SELECT lower(trim(name)) FROM event_price_tiers WHERE id = $3)`,
+		eventID, occurrence, *tierID,
+	).Scan(&tierBooked); err != nil {
+		return fmt.Errorf("booking: count ticket seats: %w", err)
+	}
+	if int64(tierBooked+quantity) > tierCapacity.Int64 {
+		return errTicketSoldOut
+	}
+	return nil
 }
 
 // Helper to create string pointers
@@ -952,6 +1034,14 @@ func (s *bookingService) confirmBooking(ctx context.Context, bookingID uuid.UUID
 	if booking.Status != models.BookingStatusPending {
 		fmt.Printf("[BOOKING] ConfirmBooking: cannot confirm from status=%s\n", booking.Status)
 		return nil, fmt.Errorf("booking cannot be confirmed from status: %s", booking.Status)
+	}
+
+	// Paid straight to the host: only the host's own answer confirms it
+	// (AnswerUPIPayment). Guests can reach this call for their own booking.
+	if err := s.attachUPI(ctx, booking); err != nil {
+		return nil, err
+	} else if booking.DirectPayment != nil {
+		return nil, ErrDirectUPI
 	}
 
 	fmt.Printf("[BOOKING] ConfirmBooking: status=%s -> confirmed, quantity=%d\n", booking.Status, booking.Quantity)
@@ -1350,6 +1440,10 @@ func (s *bookingService) performCancellation(ctx context.Context, booking *model
 		return nil, fmt.Errorf("cancel: %w", err)
 	}
 
+	if err := cancelUPIPayment(ctx, tx, booking, hostCancel); err != nil {
+		return nil, fmt.Errorf("cancel: UPI payment: %w", err)
+	}
+
 	// ── Mark the booking ─────────────────────────────────────────────────
 	if err := bookingTx.UpdateStatus(ctx, booking.ID, finalStatus); err != nil {
 		return nil, fmt.Errorf("cancel: update booking status: %w", err)
@@ -1388,15 +1482,36 @@ func (s *bookingService) performCancellation(ctx context.Context, booking *model
 	booking.Status = finalStatus
 	booking.CancelledAt = &now
 	s.dispatcher.Publish(event.BookingCancelled, booking)
+	// A host who cancelled was told what they owe before they did it.
+	if hostCancel {
+		return booking, nil
+	}
+	if err := s.attachUPI(ctx, booking); err != nil {
+		fmt.Printf("[UPI] booking %s cancelled, host not emailed: %v\n", booking.ID, err)
+	} else if booking.DirectPayment != nil && booking.DirectPayment.Status == models.UPIRefundDue {
+		s.notifyUPIAsync(booking, upiMailRefundDue)
+	}
 	return booking, nil
 }
 
 func (s *bookingService) GetUserBookings(ctx context.Context, userID uuid.UUID) ([]*models.Booking, error) {
-	return s.bookingRepo.ListByUserID(ctx, userID)
+	all, err := s.bookingRepo.ListByUserID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.attachUPI(ctx, all...); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	return slices.DeleteFunc(all, func(b *models.Booking) bool { return hidesFromGuest(b.DirectPayment, now) }), nil
 }
 
 func (s *bookingService) GetBooking(ctx context.Context, bookingID uuid.UUID) (*models.Booking, error) {
-	return s.bookingRepo.GetByID(ctx, bookingID)
+	b, err := s.bookingRepo.GetByID(ctx, bookingID)
+	if err != nil || b == nil {
+		return b, err
+	}
+	return b, s.attachUPI(ctx, b)
 }
 
 // evaluateScan resolves a scanned ticket into a verdict. Shared by verify and
@@ -1521,6 +1636,9 @@ func (s *bookingService) SendTicketNotification(ctx context.Context, bookingID u
 	}
 	if booking == nil {
 		return fmt.Errorf("booking not found")
+	}
+	if booking.Status == models.BookingStatusPending {
+		return errors.New("this booking isn't confirmed yet")
 	}
 
 	user, err := s.userRepo.GetByID(ctx, booking.UserID)

@@ -131,7 +131,8 @@ var eventColumns = `id, host_id,
 	schedule_type, custom_dates,
 	session_type, break_minutes, session_windows,
 	private_access_mode,
-	monthly_pass_price_cents, monthly_pass_session_limit, monthly_pass_capacity`
+	monthly_pass_price_cents, monthly_pass_session_limit, monthly_pass_capacity,
+	payment_mode`
 
 func scanEvent(row interface {
 	Scan(dest ...interface{}) error
@@ -154,6 +155,7 @@ func scanEvent(row interface {
 		&e.SessionType, &e.BreakMinutes, &e.SessionWindows,
 		&e.PrivateAccessMode,
 		&e.MonthlyPassPriceCents, &e.MonthlyPassSessionLimit, &e.MonthlyPassCapacity,
+		&e.PaymentMode,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -188,7 +190,8 @@ func (r *postgresEventRepository) Create(ctx context.Context, event *models.Even
 			schedule_type, custom_dates,
 			session_type, break_minutes, session_windows,
 			private_access_mode,
-			monthly_pass_price_cents, monthly_pass_session_limit, monthly_pass_capacity
+			monthly_pass_price_cents, monthly_pass_session_limit, monthly_pass_capacity,
+			payment_mode
 		) VALUES (
 			$1, $2,
 			$3, $4, $5, $6,
@@ -205,7 +208,8 @@ func (r *postgresEventRepository) Create(ctx context.Context, event *models.Even
 			$42, $43,
 			$44, $45, $46,
 			$47,
-			$48, $49, $50
+			$48, $49, $50,
+			$51
 		)
 	`
 	if event.ID == uuid.Nil {
@@ -219,6 +223,9 @@ func (r *postgresEventRepository) Create(ctx context.Context, event *models.Even
 	}
 	if event.PrivateAccessMode == "" {
 		event.PrivateAccessMode = models.PrivateAccessModePasskey
+	}
+	if event.PaymentMode == "" {
+		event.PaymentMode = models.PaymentModePlatform
 	}
 	_, err := r.db.ExecContext(ctx, query,
 		event.ID, event.HostID,
@@ -237,6 +244,7 @@ func (r *postgresEventRepository) Create(ctx context.Context, event *models.Even
 		event.SessionType, event.BreakMinutes, event.SessionWindows,
 		event.PrivateAccessMode,
 		event.MonthlyPassPriceCents, event.MonthlyPassSessionLimit, event.MonthlyPassCapacity,
+		event.PaymentMode,
 	)
 	return err
 }
@@ -257,8 +265,9 @@ func (r *postgresEventRepository) Update(ctx context.Context, event *models.Even
 			schedule_type = $41, custom_dates = $42,
 			session_type = $43, break_minutes = $44, session_windows = $45,
 			private_access_mode = $46,
-			monthly_pass_price_cents = $47, monthly_pass_session_limit = $48, monthly_pass_capacity = $49
-		WHERE id = $50
+			monthly_pass_price_cents = $47, monthly_pass_session_limit = $48, monthly_pass_capacity = $49,
+			payment_mode = $50
+		WHERE id = $51
 	`
 	if event.ScheduleType == "" {
 		event.ScheduleType = models.ScheduleTypeOneTime
@@ -268,6 +277,9 @@ func (r *postgresEventRepository) Update(ctx context.Context, event *models.Even
 	}
 	if event.PrivateAccessMode == "" {
 		event.PrivateAccessMode = models.PrivateAccessModePasskey
+	}
+	if event.PaymentMode == "" {
+		event.PaymentMode = models.PaymentModePlatform
 	}
 	_, err := r.db.ExecContext(ctx, query,
 		event.Title, event.HookLine, event.Mood, event.Description,
@@ -284,6 +296,7 @@ func (r *postgresEventRepository) Update(ctx context.Context, event *models.Even
 		event.SessionType, event.BreakMinutes, event.SessionWindows,
 		event.PrivateAccessMode,
 		event.MonthlyPassPriceCents, event.MonthlyPassSessionLimit, event.MonthlyPassCapacity,
+		event.PaymentMode,
 		event.ID,
 	)
 	return err

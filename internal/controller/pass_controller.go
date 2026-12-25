@@ -253,6 +253,7 @@ func passErrorStatus(err error) int {
 		msg == "not authorized to cancel this pass",
 		msg == "not authorized to use this pass",
 		msg == "not your experience",
+		msg == service.ErrHostCannotSell.Error(),
 		msg == "invalid passkey",
 		msg == "the host needs to approve your request to join before you can buy a pass":
 		return http.StatusForbidden

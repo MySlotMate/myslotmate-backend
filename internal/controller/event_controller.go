@@ -22,6 +22,7 @@ import (
 
 type EventController struct {
 	eventService service.EventService
+	pro          *service.ProService // private events need Pro; nil = no lock
 	// Used to turn an authenticated caller into the host they are, so a request
 	// cannot simply claim someone else's host_id. All three may be nil, in which
 	// case the controller keeps the legacy body-supplied behaviour.
@@ -52,6 +53,12 @@ func (c *EventController) WithGalleryNotifier(g *GalleryNotifier) *EventControll
 
 func NewEventController(s service.EventService) *EventController {
 	return &EventController{eventService: s}
+}
+
+// WithPro locks turning an event private behind the host's Pro plan.
+func (c *EventController) WithPro(p *service.ProService) *EventController {
+	c.pro = p
+	return c
 }
 
 // WithAuth attaches the identity lookups. Separate from the constructor so the
@@ -104,13 +111,13 @@ func (c *EventController) hostIDFor(r *http.Request, bodyHostID uuid.UUID) (uuid
 	return actingHostID(r, c.userRepo, c.hostRepo, bodyHostID)
 }
 
-// errOneOnOneProOnly: 1:1 sessions are for professional hosts only. Admins set
-// hosts.is_professional; community hosts run group events.
+// errOneOnOneProOnly: 1:1 sessions are for professional hosts only (admins set
+// hosts.is_professional); community hosts run group events.
 var errOneOnOneProOnly = errors.New("1:1 sessions are only for professional hosts")
 
-// checkSessionType rejects a 1:1 session from a host who is not professional.
-// wasOneOnOne lets a host keep editing a 1:1 they made before being changed to
-// community, rather than locking them out of it.
+// checkSessionType rejects a 1:1 session from a host who isn't professional.
+// wasOneOnOne lets a host keep editing a 1:1 they made before being changed to community,
+// rather than locking them out of it.
 func (c *EventController) checkSessionType(r *http.Request, hostID uuid.UUID, st *models.SessionType, wasOneOnOne bool) error {
 	if st == nil || *st != models.SessionTypeOneOnOne || wasOneOnOne || c.hostRepo == nil {
 		return nil
@@ -314,6 +321,9 @@ type EventCreateRequestBody struct {
 
 	// Monthly pass config. Omitted leaves it alone; price_cents 0 switches it off.
 	MonthlyPass *service.MonthlyPassInput `json:"monthly_pass,omitempty"`
+
+	// Where guests pay: "platform" or "upi" (see service/upi.go).
+	PaymentMode *models.PaymentMode `json:"payment_mode,omitempty"`
 }
 
 type EventUpdateRequestBody struct {
@@ -364,6 +374,9 @@ type EventUpdateRequestBody struct {
 
 	// Monthly pass config. Omitted leaves it alone; price_cents 0 switches it off.
 	MonthlyPass *service.MonthlyPassInput `json:"monthly_pass,omitempty"`
+
+	// Where guests pay: "platform" or "upi" (see service/upi.go).
+	PaymentMode *models.PaymentMode `json:"payment_mode,omitempty"`
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────────
@@ -446,6 +459,7 @@ func (c *EventController) CreateEvent(w http.ResponseWriter, r *http.Request) {
 		AccessPasskey:     req.AccessPasskey,
 		PasskeyGrantsFree: req.PasskeyGrantsFree,
 		MonthlyPass:       req.MonthlyPass,
+		PaymentMode:       req.PaymentMode,
 	}
 
 	// Any signed-in user may host free events: their first event creates a
@@ -471,11 +485,19 @@ func (c *EventController) CreateEvent(w http.ResponseWriter, r *http.Request) {
 		RespondError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	if req.IsPrivate && !allowPro(w, r, c.pro, hostID, service.ProPrivateEvent) {
+		return
+	}
 
 	evt, err := c.eventService.CreateEvent(r.Context(), hostID, svcReq)
 	if err != nil {
 		if errors.Is(err, service.ErrFreeHostLimit) {
 			RespondError(w, http.StatusForbidden, strings.TrimPrefix(err.Error(), service.ErrFreeHostLimit.Error()+": "))
+			return
+		}
+		var pe *service.ProError
+		if errors.As(err, &pe) {
+			respondPro(w, err)
 			return
 		}
 		if errors.Is(err, service.ErrInvalidEventMood) {
@@ -549,6 +571,7 @@ func (c *EventController) UpdateEvent(w http.ResponseWriter, r *http.Request) {
 		AccessPasskey:     body.AccessPasskey,
 		PasskeyGrantsFree: body.PasskeyGrantsFree,
 		MonthlyPass:       body.MonthlyPass,
+		PaymentMode:       body.PaymentMode,
 	}
 
 	hostID, err := c.hostIDFor(r, body.HostID)
@@ -562,6 +585,16 @@ func (c *EventController) UpdateEvent(w http.ResponseWriter, r *http.Request) {
 		was := gerr == nil && before != nil && before.SessionType == models.SessionTypeOneOnOne
 		if err := c.checkSessionType(r, hostID, body.SessionType, was); err != nil {
 			RespondError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+
+	// Only turning an event private needs Pro: one that already is stays
+	// editable after the plan ends. It is the owner's plan that counts, also
+	// when a co-host makes the change.
+	if body.IsPrivate != nil && *body.IsPrivate {
+		before, gerr := c.eventService.GetEvent(r.Context(), eventID)
+		if gerr == nil && before != nil && !before.IsPrivate && !allowPro(w, r, c.pro, before.HostID, service.ProPrivateEvent) {
 			return
 		}
 	}
@@ -589,6 +622,11 @@ func (c *EventController) UpdateEvent(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, service.ErrFreeHostLimit) {
 			RespondError(w, http.StatusForbidden, strings.TrimPrefix(err.Error(), service.ErrFreeHostLimit.Error()+": "))
+			return
+		}
+		var pe *service.ProError
+		if errors.As(err, &pe) {
+			respondPro(w, err)
 			return
 		}
 		if errors.Is(err, service.ErrInvalidEventMood) {
@@ -636,6 +674,11 @@ func (c *EventController) DeleteEvent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := c.eventService.DeleteEvent(r.Context(), eventID, hostID); err != nil {
+		var coded *service.ProError
+		if errors.As(err, &coded) {
+			respondPro(w, err)
+			return
+		}
 		if err.Error() == "event not found" {
 			RespondError(w, http.StatusNotFound, err.Error())
 			return

@@ -9,9 +9,9 @@ import "time"
 // A host cancelling (one booking or the whole experience) always refunds; this
 // is for guest cancels only.
 //
-// ponytail: `strict` promises 50% a week out, but a partial refund means
+// ponytail: `strict` was meant to be 50% a week out, but a partial refund means
 // splitting the reversal between guest and host, which neither backend does.
-// It is treated as non-refundable until partial reversal exists.
+// Until partial reversal exists it gives no refund, and the site says so.
 
 // fullRefundHours: hours before the session a full refund is still due.
 // A negative value means never refunded.

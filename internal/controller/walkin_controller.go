@@ -349,7 +349,7 @@ func respondWalkInError(w http.ResponseWriter, err error) {
 	case errors.Is(err, service.ErrWalkInDuplicate):
 		RespondError(w, http.StatusConflict, err.Error())
 		return
-	case errors.Is(err, service.ErrWalkInNotOwner):
+	case errors.Is(err, service.ErrWalkInNotOwner), errors.Is(err, service.ErrDirectUPI):
 		RespondError(w, http.StatusForbidden, err.Error())
 		return
 	case errors.Is(err, service.ErrWalkInTiered):

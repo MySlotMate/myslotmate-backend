@@ -21,6 +21,7 @@ import (
 )
 
 type PayoutController struct {
+	pro           *service.ProService // co-host invites need Pro; nil = no lock
 	payoutService service.PayoutService
 	userRepo      repository.UserRepository
 	hostRepo      repository.HostRepository
@@ -42,6 +43,12 @@ func NewPayoutController(
 		firebaseAuth:  fa,
 		jwtSecret:     jwtSecret,
 	}
+}
+
+// WithPro locks co-host invites behind the host's Pro plan.
+func (c *PayoutController) WithPro(p *service.ProService) *PayoutController {
+	c.pro = p
+	return c
 }
 
 func (c *PayoutController) RegisterRoutes(r chi.Router) {
@@ -380,6 +387,9 @@ func (c *PayoutController) InviteCoHost(w http.ResponseWriter, r *http.Request) 
 	hostID, err := c.resolveHostID(r.Context())
 	if err != nil {
 		RespondError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if !allowPro(w, r, c.pro, hostID, service.ProCoHosting) {
 		return
 	}
 	var req InviteCoHostReq

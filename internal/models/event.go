@@ -29,6 +29,15 @@ const (
 	SessionTypeOneOnOne SessionType = "one_on_one"
 )
 
+// PaymentMode is where a paid event's guests pay: through Myslotmate, or
+// straight to the host's own UPI account (see service/upi.go).
+type PaymentMode string
+
+const (
+	PaymentModePlatform PaymentMode = "platform"
+	PaymentModeUPI      PaymentMode = "upi"
+)
+
 // SessionWindow is one continuous stretch of a day the host is available for
 // one-on-one sessions (e.g. 10:00–12:00). Date and times are IST wall-clock,
 // exactly as the host typed them; the expanded slot start times live in
@@ -122,6 +131,9 @@ type Event struct {
 	IsRecurring    bool           `db:"is_recurring" json:"is_recurring"`
 	RecurrenceRule *string        `db:"recurrence_rule" json:"recurrence_rule,omitempty"` // e.g. "FREQ=WEEKLY;BYDAY=MO"
 	CustomDates    pq.StringArray `db:"custom_dates" json:"custom_dates"`                 // ISO timestamps for custom/dynamic date slots
+
+	// Ignored while the event is free.
+	PaymentMode PaymentMode `db:"payment_mode" json:"payment_mode"`
 
 	// ── Monthly pass ────────────────────────────────────────────────────────
 	// Opt-in, recurring events only. MonthlyPassPriceCents nil = the event has

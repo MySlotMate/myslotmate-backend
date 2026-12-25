@@ -70,6 +70,12 @@ type Provider interface {
 	// CreatePaymentLink creates a hosted payment page and lets Razorpay send
 	// it to the customer by SMS and email.
 	CreatePaymentLink(ctx context.Context, req PaymentLinkRequest) (*PaymentLinkResponse, error)
+
+	// Recurring payments (see razorpay_subscriptions.go).
+	CreatePlan(ctx context.Context, req PlanRequest) (string, error)
+	CreateSubscription(ctx context.Context, req SubscriptionRequest) (string, error)
+	CancelSubscription(ctx context.Context, id string) error
+	VerifySubscriptionSignature(paymentID, subscriptionID, signature string) bool
 }
 
 // PaymentLinkRequest is a Razorpay payment link for a known customer.

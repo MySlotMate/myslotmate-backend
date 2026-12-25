@@ -80,6 +80,9 @@ type Booking struct {
 	NotificationSentEmail            bool       `db:"notification_sent_email" json:"notification_sent_email"`
 	ReminderNotificationSentWhatsapp bool       `db:"reminder_notification_sent_whatsapp" json:"reminder_notification_sent_whatsapp"`
 	ReminderWhatsappSentAt           *time.Time `db:"reminder_whatsapp_sent_at" json:"reminder_whatsapp_sent_at,omitempty"`
+	// DirectPayment is set when the guest pays the host's own UPI. AmountCents
+	// is then 0: that column is only money Myslotmate handled.
+	DirectPayment *UPIPayment `db:"-" json:"direct_payment,omitempty"`
 }
 
 // PayableCents is what the host is owed for this booking: host_payout_cents

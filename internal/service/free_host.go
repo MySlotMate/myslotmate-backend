@@ -22,6 +22,12 @@ const (
 // ErrFreeHostLimit wraps every free-host refusal so controllers can answer 403.
 var ErrFreeHostLimit = errors.New("free host limit")
 
+// ErrHostCannotSell refuses a guest's payment for an unapproved host's event,
+// e.g. one that was already live when the host lost approval.
+var ErrHostCannotSell = errors.New("this host can't take payments right now")
+
+const paidNeedsVerification = "paid tickets and passes open once you're a verified host. Make this experience free, or get verified"
+
 func freeHostErr(msg string) error { return fmt.Errorf("%w: %s", ErrFreeHostLimit, msg) }
 
 // eventIsPaid: a ticket price, a paid tier, or a monthly pass.
@@ -45,10 +51,10 @@ func eventIsPaid(e *models.Event, tierPrices []int64) bool {
 // before is nil on create.
 func checkFreeHostEvent(before *models.Event, beforeTiers []int64, after *models.Event, afterTiers []int64) error {
 	if eventIsPaid(after, afterTiers) && (before == nil || !eventIsPaid(before, beforeTiers)) {
-		return freeHostErr("paid tickets and passes open once you're a verified host. Make this experience free, or get verified")
+		return freeHostErr(paidNeedsVerification)
 	}
 	if after.Capacity > FreeHostMaxCapacity && (before == nil || after.Capacity > before.Capacity) {
-		return freeHostErr(fmt.Sprintf("free hosts can have up to %d guests per experience. Get verified for more", FreeHostMaxCapacity))
+		return freeHostErr(fmt.Sprintf("you can have up to %d guests per experience until you're verified", FreeHostMaxCapacity))
 	}
 	return nil
 }
@@ -65,6 +71,24 @@ func (s *eventService) isFreeHost(ctx context.Context, hostID uuid.UUID) (bool, 
 	return h != nil && h.ApplicationStatus != models.HostApplicationApproved, nil
 }
 
+// checkPublishable refuses to publish or resume an unapproved host's paid
+// event. Edits let an older paid event through (see checkFreeHostEvent), so
+// this is what stops a paid draft going live after a host loses approval.
+func (s *eventService) checkPublishable(ctx context.Context, evt *models.Event) error {
+	free, err := s.isFreeHost(ctx, evt.HostID)
+	if err != nil || !free {
+		return err
+	}
+	tiers, err := s.tierRepo.ListByEventID(ctx, evt.ID)
+	if err != nil {
+		return err
+	}
+	if eventIsPaid(evt, tierModelPrices(tiers)) {
+		return freeHostErr(paidNeedsVerification)
+	}
+	return s.checkFreeHostGoingLive(ctx, evt.HostID, evt.ID)
+}
+
 // checkFreeHostGoingLive is called whenever an event becomes live (create as
 // live, publish, resume). Ended events don't count toward the cap.
 // ponytail: count-then-write with no lock, so two publishes at the same instant
@@ -79,7 +103,7 @@ func (s *eventService) checkFreeHostGoingLive(ctx context.Context, ownerID, even
 		return err
 	}
 	if n >= FreeHostMaxLiveEvents {
-		return freeHostErr(fmt.Sprintf("free hosts can have %d live experiences at a time. Pause one or get verified", FreeHostMaxLiveEvents))
+		return freeHostErr(fmt.Sprintf("you can have %d live experiences at a time until you're verified. Pause one or get verified", FreeHostMaxLiveEvents))
 	}
 	return nil
 }

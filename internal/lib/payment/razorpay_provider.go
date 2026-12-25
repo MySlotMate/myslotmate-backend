@@ -27,7 +27,8 @@ type RazorpayProvider struct {
 	client *http.Client
 }
 
-const razorpayBaseURL = "https://api.razorpay.com/v1"
+// A var so tests can point it at a stand-in.
+var razorpayBaseURL = "https://api.razorpay.com/v1"
 
 func NewRazorpayProvider(cfg RazorpayConfig) Provider {
 	return &RazorpayProvider{

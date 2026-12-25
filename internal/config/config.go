@@ -79,6 +79,9 @@ type CashfreeConfig struct {
 	PublicKey     string // PEM-encoded RSA public key for signature generation
 	WebhookSecret string
 	APIVersion    string
+	// PAYOUT_ENCRYPTION_KEY: base64 of the 32-byte key that encrypts host bank
+	// account numbers at rest. Must be the same value in the Node port.
+	AccountEncryptionKey string
 }
 
 // GeminiConfig holds Gemini API credentials for the RAG chatbot.
@@ -232,6 +235,8 @@ func Load() (*Config, error) {
 			WebhookSecret: getEnv("CASHFREE_WEBHOOK_SECRET", ""),
 			APIVersion:    getEnv("CASHFREE_API_VERSION", "2024-01-01"),
 			PublicKey:     loadPublicKey(getEnv("CASHFREE_PUBLIC_KEY_FILE", "config/cashfree-public-key.pem")),
+
+			AccountEncryptionKey: getEnv("PAYOUT_ENCRYPTION_KEY", ""),
 		},
 		Twilio: TwilioConfig{
 			AccountSID:       getEnv("TWILIO_ACCOUNT_SID", ""),

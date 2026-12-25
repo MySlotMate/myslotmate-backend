@@ -228,7 +228,7 @@ type CancellationPolicy string
 const (
 	CancellationFlexible CancellationPolicy = "flexible"  // Full refund 24h prior
 	CancellationModerate CancellationPolicy = "moderate"  // Full refund 5 days prior
-	CancellationStrict   CancellationPolicy = "strict"    // 50% refund 1 week prior
+	CancellationStrict   CancellationPolicy = "strict"    // No refund, see service/cancellation_policy.go
 	CancellationNoRefund CancellationPolicy = "no_refund" // Non-refundable
 )
 

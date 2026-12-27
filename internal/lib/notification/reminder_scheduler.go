@@ -2,6 +2,7 @@ package notification
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -70,11 +71,11 @@ func (rs *ReminderScheduler) Stop() {
 
 // processReminders checks for bookings that need reminder notifications
 func (rs *ReminderScheduler) processReminders() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
-	// Get all pending reminder notifications (not yet sent)
-	bookings, err := rs.bookingRepo.ListPendingReminderNotifications(ctx, 100) // Get up to 100 at a time
+	// Sessions starting within the reminder window that still lack a reminder.
+	bookings, err := rs.bookingRepo.ListPendingReminderNotifications(ctx, time.Duration(rs.reminderMins)*time.Minute, 500)
 	if err != nil {
 		return fmt.Errorf("failed to list pending reminders: %w", err)
 	}
@@ -83,8 +84,6 @@ func (rs *ReminderScheduler) processReminders() error {
 		return nil
 	}
 
-	now := time.Now()
-
 	for _, booking := range bookings {
 		// Fetch event details
 		evt, err := rs.eventRepo.GetByID(ctx, booking.EventID)
@@ -92,17 +91,9 @@ func (rs *ReminderScheduler) processReminders() error {
 			continue
 		}
 
-		// Calculate if it's time to send the reminder
-		// Reminder window: [eventTime - reminderMins] to [eventTime]
-		reminderTime := evt.Time.Add(-time.Duration(rs.reminderMins) * time.Minute)
-
-		// If current time is before reminder time, skip
-		if now.Before(reminderTime) {
-			continue
-		}
-
-		// If the event has already started, skip both channels
-		if now.After(evt.Time) {
+		// A long run may reach a session after it has started.
+		startsAt := sessionTime(booking, evt)
+		if time.Now().After(startsAt) {
 			continue
 		}
 
@@ -121,15 +112,20 @@ func (rs *ReminderScheduler) processReminders() error {
 
 		// Send the reminder notification
 		fmt.Printf("[REMINDER] Sending reminder for booking %s (event %s at %s)\n",
-			booking.ID, evt.Title, evt.Time.Format("2006-01-02 15:04:05"))
+			booking.ID, evt.Title, startsAt.Format("2006-01-02 15:04:05"))
 
-		// Send WhatsApp reminder only if not already sent. The send call marks
-		// the booking's WhatsApp flag on success, so it won't be re-sent next tick.
-		if !booking.ReminderNotificationSentWhatsapp {
+		// Claim the WhatsApp reminder before sending it, so a second server (as
+		// during a deploy) can't send it too. A failed send gives the claim back.
+		if claimed, err := rs.bookingRepo.ClaimWhatsappReminder(ctx, booking.ID); err != nil {
+			fmt.Printf("[REMINDER] Error claiming WhatsApp reminder for booking %s: %v\n", booking.ID, err)
+		} else if claimed {
 			if err := rs.notifService.SendEventReminderWhatsapp(ctx, booking, user, evt); err != nil {
-				fmt.Printf("[REMINDER] Error sending WhatsApp reminder for booking %s: %v\n",
-					booking.ID, err)
-				// Non-critical failure — independent of email below
+				fmt.Printf("[REMINDER] Error sending WhatsApp reminder for booking %s: %v\n", booking.ID, err)
+				if errors.Is(err, ErrMaybeSent) {
+					// keep the claim: a second reminder is worse than a missed one
+				} else if err := rs.bookingRepo.ReleaseWhatsappReminder(context.WithoutCancel(ctx), booking.ID); err != nil {
+					fmt.Printf("[REMINDER] Error releasing WhatsApp reminder for booking %s: %v\n", booking.ID, err)
+				}
 			}
 		}
 

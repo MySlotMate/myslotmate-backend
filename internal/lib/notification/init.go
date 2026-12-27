@@ -26,6 +26,7 @@ func InitializeNotificationService(
 		bookingRepo,
 		eventRepo,
 		userRepo,
+		nil,
 	), nil
 }
 

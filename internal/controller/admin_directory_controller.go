@@ -716,6 +716,29 @@ func (c *AdminDirectoryController) SendBookingReminder(w http.ResponseWriter, r 
 	})
 }
 
+// bulkNotifyTargets picks who a bulk message goes to. An announcement reaches
+// each guest once, however many sessions they booked. A reminder names the
+// session, so it goes out per booking, but only for sessions still to come.
+func bulkNotifyTargets(bookings []*models.Booking, announcement bool, now time.Time) []*models.Booking {
+	var out []*models.Booking
+	seen := map[uuid.UUID]bool{}
+	for _, b := range bookings {
+		if b.Status != models.BookingStatusConfirmed && b.Status != models.BookingStatusPending {
+			continue
+		}
+		if announcement {
+			if seen[b.UserID] {
+				continue
+			}
+			seen[b.UserID] = true
+		} else if b.OccurrenceDate.Before(now) {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
 type BulkNotifyRequest struct {
 	Message string `json:"message"`
 	Channel string `json:"channel"` // "both" | "whatsapp" | "email"
@@ -751,13 +774,7 @@ func (c *AdminDirectoryController) BulkNotifyEventGuests(w http.ResponseWriter, 
 		return
 	}
 
-	// Filter active bookings: confirmed, pending
-	var targetBookings []*models.Booking
-	for _, b := range bookings {
-		if b.Status == "confirmed" || b.Status == "pending" {
-			targetBookings = append(targetBookings, b)
-		}
-	}
+	targetBookings := bulkNotifyTargets(bookings, req.Message != "", time.Now())
 
 	if len(targetBookings) == 0 {
 		RespondSuccess(w, http.StatusOK, map[string]interface{}{
@@ -772,6 +789,11 @@ func (c *AdminDirectoryController) BulkNotifyEventGuests(w http.ResponseWriter, 
 		bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 
+		var waSent, waFailed, noPhone int
+		defer func() {
+			log.Printf("[BULK_NOTIFY] event=%s whatsapp handed over=%d failed=%d no phone=%d\n", eventID, waSent, waFailed, noPhone)
+		}()
+
 		for _, booking := range targetBookings {
 			user, err := c.userRepo.GetByID(bgCtx, booking.UserID)
 			if err != nil || user == nil {
@@ -779,18 +801,23 @@ func (c *AdminDirectoryController) BulkNotifyEventGuests(w http.ResponseWriter, 
 			}
 
 			// WhatsApp Notification
-			if (req.Channel == "both" || req.Channel == "whatsapp") && user.PhnNumber != "" && c.notifService != nil {
-				if req.Message != "" {
-					kapso := c.notifService.GetKapsoClient()
-					if kapso != nil {
-						_ = kapso.SendTextMessage(bgCtx, user.PhnNumber, req.Message)
+			if (req.Channel == "both" || req.Channel == "whatsapp") && c.notifService != nil {
+				phone, err := c.bookingRepo.GetWhatsappPhone(bgCtx, user.ID)
+				switch {
+				case err != nil || phone == "":
+					noPhone++
+				default:
+					if req.Message != "" {
+						err = c.notifService.SendAnnouncementWhatsapp(bgCtx, phone, user.Name, event.Title, req.Message)
 					} else {
-						// Fall back to standard template reminder on Twilio if Kapso is missing
-						_ = c.notifService.SendEventReminderWhatsapp(bgCtx, booking, user, event)
+						err = c.notifService.SendEventReminderWhatsapp(bgCtx, booking, user, event)
 					}
-				} else {
-					// Send standard reminder
-					_ = c.notifService.SendEventReminderWhatsapp(bgCtx, booking, user, event)
+					if err != nil {
+						waFailed++
+						log.Printf("[BULK_NOTIFY] WhatsApp for booking %s failed: %v\n", booking.ID, err)
+					} else {
+						waSent++
+					}
 				}
 			}
 

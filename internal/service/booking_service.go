@@ -41,6 +41,7 @@ type BookingService interface {
 	AdminDecideUPIRefund(ctx context.Context, admin string, bookingID uuid.UUID, outcome, note string) error
 	RunUPITimers(ctx context.Context)
 	SendTicketNotification(ctx context.Context, bookingID uuid.UUID, fileName string, pdfBytes []byte, auto bool) error
+	SendMissedTickets(ctx context.Context) (int, error)
 	// VerifyScannedTicket judges a scanned ticket against the event and
 	// occurrence the host is currently manning, without changing anything.
 	VerifyScannedTicket(ctx context.Context, req ScanVerifyRequest) (*ScanResult, error)
@@ -1666,6 +1667,50 @@ func (s *bookingService) SendTicketNotification(ctx context.Context, bookingID u
 	return sendTicketOnce(ctx, s.bookingRepo, bookingID, send)
 }
 
+// SendMissedTickets sends the WhatsApp tickets that never went out: the guest
+// closed the page before it could send one, or WhatsApp refused the first copy.
+// It returns how many were handed over.
+func (s *bookingService) SendMissedTickets(ctx context.Context) (int, error) {
+	if s.notificationService == nil || s.notificationService.GetKapsoClient() == nil {
+		return 0, nil // the plain-text path can't carry a PDF
+	}
+	missed, err := s.bookingRepo.ListMissedWhatsappTickets(ctx, 50)
+	if err != nil {
+		return 0, err
+	}
+	sent := 0
+	for _, b := range missed {
+		if ctx.Err() != nil {
+			return sent, ctx.Err()
+		}
+		if err := s.sendMissedTicket(ctx, b); err != nil {
+			log.Printf("[BOOKING] WhatsApp ticket for %s: %v", b.ID, err)
+			continue
+		}
+		sent++
+	}
+	return sent, nil
+}
+
+func (s *bookingService) sendMissedTicket(ctx context.Context, b *models.Booking) error {
+	evt, err := s.eventRepo.GetByID(ctx, b.EventID)
+	if err != nil {
+		return err
+	}
+	user, err := s.userRepo.GetByID(ctx, b.UserID)
+	if err != nil {
+		return err
+	}
+	if evt == nil || user == nil {
+		return errors.New("event or guest not found")
+	}
+	pdf, err := renderTicketPDF(b, evt, user.Name)
+	if err != nil {
+		return err
+	}
+	return s.SendTicketNotification(ctx, b.ID, ticketFileName(b.ID), pdf, true)
+}
+
 type whatsappClaimer interface {
 	ClaimWhatsappNotification(ctx context.Context, id uuid.UUID) (bool, error)
 	ReleaseWhatsappNotification(ctx context.Context, id uuid.UUID) error
@@ -1681,6 +1726,9 @@ func sendTicketOnce(ctx context.Context, repo whatsappClaimer, id uuid.UUID, sen
 		return err
 	}
 	if err := send(ctx); err != nil {
+		if errors.Is(err, notification.ErrMaybeSent) {
+			return err // keep the claim, so the guest never gets it twice
+		}
 		if rerr := repo.ReleaseWhatsappNotification(ctx, id); rerr != nil {
 			log.Printf("[BOOKING] release WhatsApp claim for %s: %v", id, rerr)
 		}

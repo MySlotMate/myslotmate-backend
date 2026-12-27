@@ -2,6 +2,7 @@ package notification
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"myslotmate-backend/internal/config"
@@ -82,6 +83,8 @@ type NotificationService interface {
 	GetKapsoClient() *KapsoClient
 	SendCustomEmail(ctx context.Context, to string, subject string, htmlBody string) error
 	SendAdminHostPendingAlert(ctx context.Context, hostName string, hostCity string, hostPhone string, adminPhoneNumbers []string) error
+	// SendAnnouncementWhatsapp sends an admin's own words to a guest of an event.
+	SendAnnouncementWhatsapp(ctx context.Context, phone, userName, eventTitle, message string) error
 	// RSVP join requests — see the implementations for the delivery strategy.
 	SendJoinRequestReceivedWhatsapp(ctx context.Context, hostPhone, hostName, guestName, eventTitle string) error
 	SendJoinRequestApprovedWhatsapp(ctx context.Context, guestPhone, guestName, eventTitle string) error
@@ -105,6 +108,7 @@ func NewTwilioNotificationService(
 	bookingRepo repository.BookingRepository,
 	eventRepo repository.EventRepository,
 	userRepo repository.UserRepository,
+	onKapsoResult func(context.Context, SendResult),
 ) *TwilioNotificationService {
 	client := twilio.NewRestClientWithParams(twilio.ClientParams{
 		Username: cfg.AccountSID,
@@ -114,6 +118,7 @@ func NewTwilioNotificationService(
 	var kapsoClient *KapsoClient
 	if kapsoCfg != nil && kapsoCfg.APIKey != "" && kapsoCfg.PhoneNumberID != "" {
 		kapsoClient = NewKapsoClient(kapsoCfg.APIKey, kapsoCfg.PhoneNumberID)
+		kapsoClient.OnResult = onKapsoResult
 	}
 
 	return &TwilioNotificationService{
@@ -128,23 +133,49 @@ func NewTwilioNotificationService(
 	}
 }
 
+// sessionTime is when the booked session starts. A repeating event has many
+// sessions; event.Time is only the first.
+func sessionTime(booking *models.Booking, event *models.Event) time.Time {
+	if booking.OccurrenceDate.IsZero() {
+		return event.Time
+	}
+	return booking.OccurrenceDate
+}
+
+// guestPhone is the number to message a guest on. Guests who signed in by email
+// may have given one only on the attendee form.
+func (s *TwilioNotificationService) guestPhone(ctx context.Context, user *models.User) (string, error) {
+	if p := strings.TrimSpace(user.PhnNumber); p != "" {
+		return p, nil
+	}
+	p, err := s.bookingRepo.GetWhatsappPhone(ctx, user.ID)
+	if err != nil {
+		return "", fmt.Errorf("look up guest phone: %w", err)
+	}
+	if p == "" {
+		return "", errors.New("user phone not available")
+	}
+	return p, nil
+}
+
 // SendBookingConfirmationWhatsapp sends booking confirmation via WhatsApp
 // Message includes event name, time, and booking details
 func (s *TwilioNotificationService) SendBookingConfirmationWhatsapp(ctx context.Context, booking *models.Booking, user *models.User, event *models.Event) error {
-	if user.PhnNumber == "" {
-		return fmt.Errorf("user phone not available")
+	phone, err := s.guestPhone(ctx, user)
+	if err != nil {
+		return err
 	}
 
 	// Format message with booking details
 	message := fmt.Sprintf(
 		"🎉 Booking Confirmed!\n\nEvent: %s\nTime: %s\nTickets: %d\n\nThank you for booking with MySlotMate!",
 		event.Title,
-		timeutil.FormatEventTime(event.Time),
+		timeutil.FormatEventTime(sessionTime(booking, event)),
 		booking.Quantity,
 	)
 
 	if s.kapsoClient != nil {
-		if err := s.kapsoClient.SendTextMessage(ctx, user.PhnNumber, message); err != nil {
+		if err := s.kapsoClient.SendTextMessage(ctx, phone, message); err != nil {
 			return fmt.Errorf("failed to send WhatsApp message via Kapso: %w", err)
 		}
 	} else {
@@ -154,7 +185,7 @@ func (s *TwilioNotificationService) SendBookingConfirmationWhatsapp(ctx context.
 		// Send WhatsApp message via Twilio with formatted phone number
 		params := &twilioapiv2010.CreateMessageParams{}
 		params.SetFrom("whatsapp:" + formatPhoneNumber(s.cfg.WhatsappNumber))
-		params.SetTo("whatsapp:" + formatPhoneNumber(user.PhnNumber))
+		params.SetTo("whatsapp:" + formatPhoneNumber(phone))
 		params.SetBody(message)
 
 		_, err := s.client.Api.CreateMessage(params)
@@ -188,28 +219,39 @@ func (s *TwilioNotificationService) SendPassConfirmationWhatsapp(ctx context.Con
 		sessions,
 		timeutil.FormatEventTime(validUntil),
 	)
-	return s.sendWhatsappText(ctx, phone, message)
+	name, lang := s.template(func(c *config.KapsoConfig) (string, string) {
+		return c.PassConfirmTemplateName, c.PassConfirmTemplateLang
+	})
+	return s.sendWhatsAppWithTemplateFallback(ctx, "PASS", phone, message, name, lang,
+		textParam("name", userName), textParam("event_name", eventTitle),
+		textParam("sessions", sessions), textParam("valid_until", timeutil.FormatEventTime(validUntil)))
 }
 
 // SendPassExpiringWhatsapp reminds a guest that their pass runs out soon and
 // how many sessions are still on it.
 func (s *TwilioNotificationService) SendPassExpiringWhatsapp(ctx context.Context, phone, userName, eventTitle, eventSlug string, sessionsLeft int, validUntil time.Time) error {
-	left := "You still have sessions on it"
+	left := "sessions"
 	if sessionsLeft == 1 {
-		left = "You still have 1 session left"
+		left = "1 session left"
 	} else if sessionsLeft > 1 {
-		left = fmt.Sprintf("You still have %d sessions left", sessionsLeft)
+		left = fmt.Sprintf("%d sessions left", sessionsLeft)
 	}
+	link := s.siteURL() + "/experience/" + eventSlug
 	message := fmt.Sprintf(
-		"%s! ⏳ Your Monthly Pass for %s ends on %s.\n\n%s — book them before it expires:\n%s/experience/%s",
+		"%s! ⏳ Your Monthly Pass for %s ends on %s.\n\nYou still have %s on it — book before it expires:\n%s",
 		passGreeting(userName),
 		eventTitle,
 		timeutil.FormatEventTime(validUntil),
 		left,
-		s.siteURL(),
-		eventSlug,
+		link,
 	)
-	return s.sendWhatsappText(ctx, phone, message)
+	name, lang := s.template(func(c *config.KapsoConfig) (string, string) {
+		return c.PassExpiringTemplateName, c.PassExpiringTemplateLang
+	})
+	return s.sendWhatsAppWithTemplateFallback(ctx, "PASS", phone, message, name, lang,
+		textParam("name", userName), textParam("event_name", eventTitle),
+		textParam("sessions", left), textParam("valid_until", timeutil.FormatEventTime(validUntil)),
+		textParam("link", link))
 }
 
 func passGreeting(userName string) string {
@@ -219,29 +261,21 @@ func passGreeting(userName string) string {
 	return "Hi"
 }
 
-// sendWhatsappText sends a plain WhatsApp message via Kapso when configured,
-// else Twilio.
-func (s *TwilioNotificationService) sendWhatsappText(ctx context.Context, phone, message string) error {
-	if phone == "" {
-		return fmt.Errorf("user phone not available")
+// template reads a template's name and language from the Kapso settings.
+func (s *TwilioNotificationService) template(pick func(*config.KapsoConfig) (name, lang string)) (string, string) {
+	if s.kapsoCfg == nil {
+		return "", ""
 	}
-	if s.kapsoClient != nil {
-		if err := s.kapsoClient.SendTextMessage(ctx, phone, message); err != nil {
-			return fmt.Errorf("failed to send WhatsApp message via Kapso: %w", err)
-		}
-		return nil
-	}
-	if s.cfg.WhatsappNumber == "" {
-		return fmt.Errorf("WhatsApp number not configured")
-	}
-	params := &twilioapiv2010.CreateMessageParams{}
-	params.SetFrom("whatsapp:" + formatPhoneNumber(s.cfg.WhatsappNumber))
-	params.SetTo("whatsapp:" + formatPhoneNumber(phone))
-	params.SetBody(message)
-	if _, err := s.client.Api.CreateMessage(params); err != nil {
-		return fmt.Errorf("failed to send WhatsApp message via Twilio: %w", err)
-	}
-	return nil
+	return pick(s.kapsoCfg)
+}
+
+// SendAnnouncementWhatsapp sends an admin's own words to a guest of an event.
+func (s *TwilioNotificationService) SendAnnouncementWhatsapp(ctx context.Context, phone, userName, eventTitle, message string) error {
+	name, lang := s.template(func(c *config.KapsoConfig) (string, string) {
+		return c.AnnouncementTemplateName, c.AnnouncementTemplateLang
+	})
+	return s.sendWhatsAppWithTemplateFallback(ctx, "ANNOUNCEMENT", phone, message, name, lang,
+		textParam("name", userName), textParam("event_name", eventTitle), textParam("message", message))
 }
 
 // SendBookingConfirmationEmail sends booking confirmation via email
@@ -261,16 +295,11 @@ func (s *TwilioNotificationService) SendBookingConfirmationEmail(ctx context.Con
 		}
 	}
 
-	// The booked session's time (a repeating event has many), not the event's first date.
-	when := booking.OccurrenceDate
-	if when.IsZero() {
-		when = event.Time
-	}
 	err := s.emailSvc.SendBookingConfirmationEmail(
 		user.Email,
 		user.Name,
 		event.Title,
-		timeutil.FormatEventTime(when),
+		timeutil.FormatEventTime(sessionTime(booking, event)),
 		fmt.Sprintf("%d", booking.Quantity),
 		files...,
 	)
@@ -289,14 +318,12 @@ func (s *TwilioNotificationService) SendBookingConfirmationEmail(ctx context.Con
 // SendEventReminderWhatsapp sends event reminder via WhatsApp
 // Called 1-2 hours before event start
 func (s *TwilioNotificationService) SendEventReminderWhatsapp(ctx context.Context, booking *models.Booking, user *models.User, event *models.Event) error {
-	if user.PhnNumber == "" {
-		return fmt.Errorf("user phone not available")
+	phone, err := s.guestPhone(ctx, user)
+	if err != nil {
+		return err
 	}
 
-	eventTimeStr := timeutil.FormatEventTime(event.Time)
-	if !booking.OccurrenceDate.IsZero() {
-		eventTimeStr = timeutil.FormatEventTime(booking.OccurrenceDate)
-	}
+	eventTimeStr := timeutil.FormatEventTime(sessionTime(booking, event))
 
 	if s.kapsoClient != nil {
 		templateName := "event_reminder"
@@ -308,28 +335,17 @@ func (s *TwilioNotificationService) SendEventReminderWhatsapp(ctx context.Contex
 			templateLang = s.kapsoCfg.ReminderTemplateLang
 		}
 
-		// Map parameters sequentially for the template: userName, eventTitle, eventTime
-		components := []TemplateComponent{
-			{
-				Type: "body",
-				Parameters: []TemplateParameter{
-					{
-						Type: "text",
-						Text: user.Name,
-					},
-					{
-						Type: "text",
-						Text: event.Title,
-					},
-					{
-						Type: "text",
-						Text: eventTimeStr,
-					},
-				},
-			},
+		// userName, eventTitle, eventTime, in the template's order. The names are
+		// needed only when the approved template uses named variables.
+		params := []TemplateParameter{textParam("name", user.Name), textParam("", event.Title), textParam("", eventTimeStr)}
+		for i := range params {
+			params[i].ParameterName = ""
+			if s.kapsoCfg != nil && len(s.kapsoCfg.ReminderTemplateParams) == len(params) {
+				params[i].ParameterName = s.kapsoCfg.ReminderTemplateParams[i]
+			}
 		}
 
-		if err := s.kapsoClient.SendTemplateMessage(ctx, user.PhnNumber, templateName, templateLang, components); err != nil {
+		if err := s.kapsoClient.SendBodyTemplateMessage(forBooking(ctx, repository.WhatsappKindReminder, booking.ID), phone, templateName, templateLang, params...); err != nil {
 			return fmt.Errorf("failed to send reminder WhatsApp via Kapso: %w", err)
 		}
 	} else {
@@ -346,7 +362,7 @@ func (s *TwilioNotificationService) SendEventReminderWhatsapp(ctx context.Contex
 		// Send WhatsApp reminder via Twilio with formatted phone number
 		params := &twilioapiv2010.CreateMessageParams{}
 		params.SetFrom("whatsapp:" + formatPhoneNumber(s.cfg.WhatsappNumber))
-		params.SetTo("whatsapp:" + formatPhoneNumber(user.PhnNumber))
+		params.SetTo("whatsapp:" + formatPhoneNumber(phone))
 		params.SetBody(message)
 
 		_, err := s.client.Api.CreateMessage(params)
@@ -394,7 +410,7 @@ func (s *TwilioNotificationService) SendEventReminderEmail(ctx context.Context, 
 		user.Email,
 		user.Name,
 		event.Title,
-		timeutil.FormatEventTime(event.Time),
+		timeutil.FormatEventTime(sessionTime(booking, event)),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to send reminder email: %w", err)
@@ -408,34 +424,6 @@ func (s *TwilioNotificationService) SendEventReminderEmail(ctx context.Context, 
 	return nil
 }
 
-// SendReminderNotifications processes pending reminder notifications (called by scheduler)
-func (s *TwilioNotificationService) SendReminderNotifications(ctx context.Context, limit int) error {
-	// Get pending reminders
-	bookings, err := s.bookingRepo.ListPendingReminderNotifications(ctx, limit)
-	if err != nil {
-		return fmt.Errorf("failed to fetch pending reminders: %w", err)
-	}
-
-	for _, booking := range bookings {
-		// Fetch related data
-		user, err := s.userRepo.GetByID(ctx, booking.UserID)
-		if err != nil || user == nil {
-			continue
-		}
-
-		event, err := s.eventRepo.GetByID(ctx, booking.EventID)
-		if err != nil || event == nil {
-			continue
-		}
-
-		// Send both WhatsApp and Email reminders
-		_ = s.SendEventReminderWhatsapp(ctx, booking, user, event)
-		_ = s.SendEventReminderEmail(ctx, booking, user, event)
-	}
-
-	return nil
-}
-
 // SendBookingConfirmationWhatsappWithPDF uploads the booking ticket PDF to Kapso and sends it to the user.
 // If Kapso is not configured, it falls back to sending a text confirmation.
 func (s *TwilioNotificationService) SendBookingConfirmationWhatsappWithPDF(ctx context.Context, booking *models.Booking, user *models.User, event *models.Event, fileName string, pdfBytes []byte) error {
@@ -443,11 +431,13 @@ func (s *TwilioNotificationService) SendBookingConfirmationWhatsappWithPDF(ctx c
 		return s.SendBookingConfirmationWhatsapp(ctx, booking, user, event)
 	}
 
-	if user.PhnNumber == "" {
-		return fmt.Errorf("user phone not available")
+	phone, err := s.guestPhone(ctx, user)
+	if err != nil {
+		return err
 	}
 
-	mediaID, err := s.kapsoClient.UploadMedia(ctx, fileName, pdfBytes)
+	sendCtx := forBooking(ctx, repository.WhatsappKindTicket, booking.ID)
+	mediaID, err := s.kapsoClient.UploadMedia(sendCtx, fileName, pdfBytes)
 	if err != nil {
 		return fmt.Errorf("failed to upload ticket PDF to Kapso: %w", err)
 	}
@@ -462,8 +452,8 @@ func (s *TwilioNotificationService) SendBookingConfirmationWhatsappWithPDF(ctx c
 	}
 
 	err = s.kapsoClient.SendTicketTemplateMessage(
-		ctx,
-		user.PhnNumber,
+		sendCtx,
+		phone,
 		mediaID,
 		fileName,
 		templateName,
@@ -509,71 +499,30 @@ func (s *TwilioNotificationService) SendAdminHostPendingAlert(ctx context.Contex
 		hostPhone,
 	)
 
-	var lastErr error
+	name, lang := s.template(func(c *config.KapsoConfig) (string, string) { return c.HostAlertTemplateName, c.HostAlertTemplateLang })
+	var errs []error
 	for _, adminPhone := range adminPhoneNumbers {
-		adminPhone = strings.TrimSpace(adminPhone)
-		if adminPhone == "" {
+		if strings.TrimSpace(adminPhone) == "" {
 			continue
 		}
-
-		if s.kapsoClient != nil {
-			log.Printf("[ADMIN_ALERT] Sending Kapso WhatsApp alert to %s for host %s...\n", adminPhone, hostName)
-			err := s.kapsoClient.SendTextMessage(ctx, adminPhone, message)
-			if err != nil && (strings.Contains(err.Error(), "422") || strings.Contains(err.Error(), "24-hour")) {
-				log.Printf("[ADMIN_ALERT] 24-hour window restriction detected. Retrying using WhatsApp template message...\n")
-				templateName := "host_application_alert"
-				templateLang := "en_US"
-				if s.kapsoCfg != nil {
-					if s.kapsoCfg.HostAlertTemplateName != "" {
-						templateName = s.kapsoCfg.HostAlertTemplateName
-					}
-					if s.kapsoCfg.HostAlertTemplateLang != "" {
-						templateLang = s.kapsoCfg.HostAlertTemplateLang
-					}
-				}
-				err = s.kapsoClient.SendHostPendingAlertTemplateMessage(ctx, adminPhone, templateName, templateLang, hostName, hostCity, hostPhone)
-			}
-
-			if err != nil {
-				log.Printf("[ADMIN_ALERT] Failed to send Kapso WhatsApp alert to %s: %v\n", adminPhone, err)
-				lastErr = err
-			} else {
-				log.Printf("[ADMIN_ALERT] Successfully sent Kapso WhatsApp alert to %s\n", adminPhone)
-			}
-		} else if s.cfg != nil && s.cfg.WhatsappNumber != "" {
-			log.Printf("[ADMIN_ALERT] Sending Twilio WhatsApp alert to %s for host %s...\n", adminPhone, hostName)
-			params := &twilioapiv2010.CreateMessageParams{}
-			params.SetFrom("whatsapp:" + formatPhoneNumber(s.cfg.WhatsappNumber))
-			params.SetTo("whatsapp:" + formatPhoneNumber(adminPhone))
-			params.SetBody(message)
-
-			if _, err := s.client.Api.CreateMessage(params); err != nil {
-				log.Printf("[ADMIN_ALERT] Failed to send Twilio WhatsApp alert to %s: %v\n", adminPhone, err)
-				lastErr = err
-			} else {
-				log.Printf("[ADMIN_ALERT] Successfully sent Twilio WhatsApp alert to %s\n", adminPhone)
-			}
-		} else {
-			log.Printf("[ADMIN_ALERT] Warning: Neither Kapso nor Twilio WhatsApp service is configured!\n")
-		}
+		errs = append(errs, s.sendWhatsAppWithTemplateFallback(ctx, "ADMIN_ALERT", adminPhone, message, name, lang,
+			textParam("name", hostName), textParam("city", hostCity), textParam("phone", hostPhone)))
 	}
-
-	return lastErr
+	return errors.Join(errs...)
 }
 
 // ── RSVP join requests ──────────────────────────────────────────────────────
 //
 // Two WhatsApp messages carry the RSVP flow: the host is told someone applied,
-// and the guest is told the answer. Both follow the same delivery strategy as
-// SendAdminHostPendingAlert — try a free-form text first (cheap, and allowed
-// while a 24-hour session window is open), and fall back to a pre-approved
-// template when WhatsApp rejects it for being outside that window.
+// and the guest is told the answer. Both go out as an approved template first;
+// see sendWhatsAppWithTemplateFallback.
 //
 // Both are best-effort by design: a request must still be recorded, and an
 // approval must still stand, if WhatsApp is down or the template is missing.
 
-// sendWhatsAppWithTemplateFallback is the shared delivery path for the two RSVP
-// messages. `tag` only labels the logs.
+// sendWhatsAppWithTemplateFallback is the shared delivery path for messages we
+// start ourselves: RSVP, passes, announcements and admin alerts. `tag` only
+// labels the logs.
 //
 // The template is tried FIRST, not as a fallback, because these are
 // business-initiated messages: nobody has necessarily messaged us recently, so
@@ -593,29 +542,28 @@ func (s *TwilioNotificationService) sendWhatsAppWithTemplateFallback(
 	ctx context.Context,
 	tag, to, message string,
 	templateName, templateLang string,
-	firstName, firstValue, secondName, secondValue string,
+	params ...TemplateParameter,
 ) error {
 	to = strings.TrimSpace(to)
 	if to == "" {
-		log.Printf("[%s] No phone number on file — skipping WhatsApp\n", tag)
-		return nil
+		return errors.New("no phone number on file")
 	}
 
 	if s.kapsoClient != nil {
-		err := s.kapsoClient.SendTwoParamTemplateMessage(
-			ctx, to, templateName, templateLang,
-			firstName, firstValue, secondName, secondValue,
-		)
-		if err != nil {
+		via := "template " + templateName
+		err := s.kapsoClient.SendBodyTemplateMessage(ctx, to, templateName, templateLang, params...)
+		// Only when the template was refused: after a timeout it may have gone out.
+		if refused := (*refusedError)(nil); errors.As(err, &refused) {
 			log.Printf("[%s] Template %q failed (%v) — falling back to plain text\n",
 				tag, templateName, err)
+			via = "plain text (arrives only if they messaged us in the last 24 hours)"
 			err = s.kapsoClient.SendTextMessage(ctx, to, message)
 		}
 		if err != nil {
 			log.Printf("[%s] WhatsApp to %s failed: %v\n", tag, to, err)
 			return err
 		}
-		log.Printf("[%s] WhatsApp sent to %s via template %q\n", tag, to, templateName)
+		log.Printf("[%s] WhatsApp handed over for %s via %s\n", tag, to, via)
 		return nil
 	}
 
@@ -656,7 +604,7 @@ func (s *TwilioNotificationService) SendJoinRequestReceivedWhatsapp(
 	}
 	return s.sendWhatsAppWithTemplateFallback(
 		ctx, "JOIN_REQUEST", hostPhone, message, templateName, templateLang,
-		"name", guestName, "event_name", eventTitle,
+		textParam("name", guestName), textParam("event_name", eventTitle),
 	)
 }
 
@@ -682,7 +630,7 @@ func (s *TwilioNotificationService) SendJoinRequestApprovedWhatsapp(
 	}
 	return s.sendWhatsAppWithTemplateFallback(
 		ctx, "JOIN_APPROVED", guestPhone, message, templateName, templateLang,
-		"name", guestName, "event_name", eventTitle,
+		textParam("name", guestName), textParam("event_name", eventTitle),
 	)
 }
 
@@ -743,8 +691,8 @@ func (s *TwilioNotificationService) SendEventPromoWhatsapp(
 	components = append(components, TemplateComponent{
 		Type: "body",
 		Parameters: []TemplateParameter{
-			{Type: "text", ParameterName: "name", Text: userName},
-			{Type: "text", ParameterName: "event_name", Text: eventTitle},
+			textParam("name", userName),
+			textParam("event_name", eventTitle),
 		},
 	})
 	if eventSlug != "" {

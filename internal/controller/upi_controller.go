@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"myslotmate-backend/internal/auth"
+	"myslotmate-backend/internal/lib/storage"
 	"myslotmate-backend/internal/service"
 
 	"github.com/go-chi/chi/v5"
@@ -16,6 +17,13 @@ type UPIController struct {
 	pro      *ProController // finds the signed-in caller the same way
 	// adminEmail is who may use the admin list besides admin logins.
 	adminEmail string
+	files      *storage.UploadService // nil when S3 is not set up
+}
+
+// WithFiles turns on payment screenshots.
+func (c *UPIController) WithFiles(s *storage.UploadService) *UPIController {
+	c.files = s
+	return c
 }
 
 func NewUPIController(u *service.UPIService, b service.BookingService, p *ProController, adminEmail string) *UPIController {
@@ -29,11 +37,14 @@ func (c *UPIController) RegisterRoutes(r chi.Router) {
 		r.Put("/", c.Save)
 		r.Post("/code", c.SendCode)
 		r.Get("/payments", c.Payments)
+		r.Get("/payments/{bookingID}/proof", c.Proof)
 		r.Post("/payments/{bookingID}/received", c.answer(true))
 		r.Post("/payments/{bookingID}/not-received", c.answer(false))
 		r.Post("/payments/{bookingID}/refunded", c.Refunded)
 		r.Post("/payments/{bookingID}/never-arrived", c.NeverArrived)
 	})
+	// Outside /bookings, which BookingController mounts.
+	r.With(auth.RequireUser(c.pro.firebaseAuth, c.pro.jwtSecret)).Post("/upi-proofs/{bookingID}", c.UploadProof)
 	r.Route("/admin/upi-payments", func(r chi.Router) {
 		r.Use(auth.RequireAdmin(c.pro.firebaseAuth, c.adminEmail, c.pro.jwtSecret))
 		r.Get("/", c.AdminList)

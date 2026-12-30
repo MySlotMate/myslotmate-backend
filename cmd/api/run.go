@@ -420,7 +420,7 @@ func main() {
 		boostController,
 		promoterController,
 		proController,
-		controller.NewUPIController(upiService, bookingService, proController, cfg.AdminEmail),
+		controller.NewUPIController(upiService, bookingService, proController, cfg.AdminEmail).WithFiles(uploadService),
 	)
 
 	srv := &http.Server{

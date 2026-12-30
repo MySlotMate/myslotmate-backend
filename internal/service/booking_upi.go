@@ -70,6 +70,7 @@ type UPIToConfirm struct {
 	RefundReference *string    `json:"refund_reference"`
 	DisputeBy       *string    `json:"dispute_by"`
 	CanDispute      bool       `json:"can_dispute"`
+	HasProof        bool       `json:"has_proof"`
 }
 
 type UPIPayments struct {
@@ -102,7 +103,7 @@ func (s *bookingService) ListHostUPIPayments(ctx context.Context, userID uuid.UU
 	out := &UPIPayments{Payments: []UPIToConfirm{}}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT p.booking_id, p.status, e.id, e.title, b.occurrence_date, u.name, b.quantity, p.amount_cents, p.upi_id, p.reference, p.claimed_at,
-		       p.refund_due_at, p.refund_reference, p.dispute_by, p.status = 'refund_due' AND p.answered_at IS NULL
+		       p.refund_due_at, p.refund_reference, p.dispute_by, p.status = 'refund_due' AND p.answered_at IS NULL, p.proof_key IS NOT NULL
 		  FROM upi_payments p
 		  JOIN bookings b ON b.id = p.booking_id
 		  JOIN events e ON e.id = b.event_id
@@ -118,7 +119,7 @@ func (s *bookingService) ListHostUPIPayments(ctx context.Context, userID uuid.UU
 	for rows.Next() {
 		var p UPIToConfirm
 		if err := rows.Scan(&p.BookingID, &p.Status, &p.EventID, &p.EventTitle, &p.OccurrenceDate, &p.GuestName, &p.Quantity, &p.AmountCents, &p.UPIID, &p.Reference, &p.ClaimedAt,
-			&p.RefundDueAt, &p.RefundReference, &p.DisputeBy, &p.CanDispute); err != nil {
+			&p.RefundDueAt, &p.RefundReference, &p.DisputeBy, &p.CanDispute, &p.HasProof); err != nil {
 			return nil, err
 		}
 		out.Payments = append(out.Payments, p)

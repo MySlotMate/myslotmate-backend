@@ -311,3 +311,23 @@ func TestUPILastSeatRace(t *testing.T) {
 	wg.Wait()
 	f.is(id, "cancelled", "refund_due")
 }
+
+func TestUPIProof(t *testing.T) {
+	f := upiBooking(t, 2)
+	ctx := context.Background()
+	guest := f.guest()
+	b := f.mustHold(guest, 1)
+	u := NewUPIService(f.db, nil, nil, nil, "")
+	if err := u.SetProof(ctx, f.guest(), b.ID, "upi-proofs/x"); err == nil {
+		t.Fatal("another user added a screenshot")
+	}
+	if err := u.SetProof(ctx, guest, b.ID, "upi-proofs/x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.ProofKey(ctx, guest, b.ID); err == nil {
+		t.Fatal("the guest is not the event owner")
+	}
+	if key, err := u.ProofKey(ctx, f.userID, b.ID); err != nil || key != "upi-proofs/x" {
+		t.Fatal(key, err)
+	}
+}

@@ -252,11 +252,18 @@ func cacheControl(folder string) string {
 // billingFolder mirrors models.BillingDocsFolder: archived invoice PDFs.
 const billingFolder = "billing/invoices/"
 
-// PutPrivateObject stores a generated document under billing/invoices/,
-// private and never cached. Other keys are refused.
+// proofFolder mirrors service.UPIProofFolder.
+const proofFolder = "hosts/government-ids/upi-proofs/"
+
+func privateKeyOK(key string) bool {
+	return (strings.HasPrefix(key, billingFolder) || strings.HasPrefix(key, proofFolder)) && !strings.Contains(key, "..")
+}
+
+// PutPrivateObject stores a billing document or a payment screenshot, private
+// and never cached. Other keys are refused.
 func (s *UploadService) PutPrivateObject(ctx context.Context, key, contentType string, body []byte) error {
-	if !strings.HasPrefix(key, billingFolder) || strings.Contains(key, "..") {
-		return fmt.Errorf("refusing to write %q outside %s", key, billingFolder)
+	if !privateKeyOK(key) {
+		return fmt.Errorf("refusing to write %q outside the private folders", key)
 	}
 	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:       aws.String(s.bucket),
@@ -268,10 +275,10 @@ func (s *UploadService) PutPrivateObject(ctx context.Context, key, contentType s
 	return err
 }
 
-// GetPrivateObject reads a document stored with PutPrivateObject.
+// GetPrivateObject reads an object stored with PutPrivateObject.
 func (s *UploadService) GetPrivateObject(ctx context.Context, key string) ([]byte, error) {
-	if !strings.HasPrefix(key, billingFolder) || strings.Contains(key, "..") {
-		return nil, fmt.Errorf("refusing to read %q outside %s", key, billingFolder)
+	if !privateKeyOK(key) {
+		return nil, fmt.Errorf("refusing to read %q outside the private folders", key)
 	}
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
 	if err != nil {

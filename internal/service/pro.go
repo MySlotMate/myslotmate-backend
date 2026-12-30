@@ -24,14 +24,18 @@ import (
 // event, codes, co-hosts) keeps working when Pro ends, so guests who already
 // hold a code or an invite are never turned away.
 
-// ProPlan is one way to pay. Prices include GST.
+// ProPlan is one way to pay. PriceCents is before GST; the host is charged
+// TotalCents. Both are filled in by plans.
 type ProPlan struct {
 	ID         string `json:"id"`
 	PriceCents int64  `json:"price_cents"`
+	GSTCents   int64  `json:"gst_cents"`
+	TotalCents int64  `json:"total_cents"`
 	Months     int    `json:"months"`
 }
 
-// ProPlans: ₹199 a month, or a year at 10% off, rounded to the rupee.
+// ProPlans: ₹199 a month, or a year at 10% off, rounded to the rupee. GST is
+// extra.
 var ProPlans = []ProPlan{
 	{ID: "monthly", PriceCents: 19900, Months: 1},
 	{ID: "yearly", PriceCents: 214900, Months: 12},
@@ -44,6 +48,35 @@ func proPlan(id string) *ProPlan {
 		}
 	}
 	return nil
+}
+
+// plans is ProPlans with GST added, at the rate our invoices use.
+func (s *ProService) plans(ctx context.Context) ([]ProPlan, error) {
+	settings, err := repository.NewBillingRepository(s.db).GetSettings(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("pro: load GST rate: %w", err)
+	}
+	out := make([]ProPlan, len(ProPlans))
+	for i, p := range ProPlans {
+		p.GSTCents = budgetGST(p.PriceCents, settings.GSTRateBps)
+		p.TotalCents = p.PriceCents + p.GSTCents
+		out[i] = p
+	}
+	return out, nil
+}
+
+// quote is the plan a host asked to buy, with its total.
+func (s *ProService) quote(ctx context.Context, id string) (*ProPlan, error) {
+	plans, err := s.plans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range plans {
+		if plans[i].ID == id {
+			return &plans[i], nil
+		}
+	}
+	return nil, &ProError{http.StatusBadRequest, "unknown_plan", "Choose the monthly or yearly plan."}
 }
 
 // ProFeature is a feature locked behind Pro; the value finishes the sentence
@@ -104,6 +137,9 @@ type ProPayment struct {
 }
 
 type ProStatus struct {
+	// Available: Pro is open to this host (see pro_switch.go). When it isn't
+	// and there is no active plan, the website shows no Pro at all.
+	Available   bool         `json:"available"`
 	Active      bool         `json:"active"`
 	Plan        *string      `json:"plan"`
 	ActiveUntil *time.Time   `json:"active_until"`
@@ -114,10 +150,21 @@ type ProStatus struct {
 
 // Status is the host's plan. Someone who has not hosted yet has none.
 func (s *ProService) Status(ctx context.Context, userID uuid.UUID) (*ProStatus, error) {
-	out := &ProStatus{Plans: ProPlans, Payments: []ProPayment{}}
+	plans, err := s.plans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := &ProStatus{Plans: plans, Payments: []ProPayment{}}
 	h, err := s.hosts.GetByUserID(ctx, userID)
-	if err != nil || h == nil {
+	if err != nil {
+		return nil, err
+	}
+	if h == nil {
+		out.Available, err = s.open(ctx, uuid.Nil)
 		return out, err
+	}
+	if out.Available, err = s.open(ctx, h.ID); err != nil {
+		return nil, err
 	}
 	var plan string
 	var until time.Time
@@ -151,10 +198,10 @@ func (s *ProService) Status(ctx context.Context, userID uuid.UUID) (*ProStatus, 
 	return out, rows.Err()
 }
 
-// Require refuses a host without an active plan.
+// Require refuses a host without an active plan, once Pro is open to them.
 func (s *ProService) Require(ctx context.Context, hostID uuid.UUID, f ProFeature) error {
 	var ok bool
-	if err := s.db.QueryRowContext(ctx, `SELECT host_pro_active($1)`, hostID).Scan(&ok); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT host_pro_active($1) OR NOT `+proOpenSQL, hostID).Scan(&ok); err != nil {
 		return err
 	}
 	if !ok {
@@ -173,29 +220,32 @@ type ProOrder struct {
 }
 
 func (s *ProService) Checkout(ctx context.Context, userID uuid.UUID, planID string) (*ProOrder, error) {
-	plan := proPlan(planID)
-	if plan == nil {
-		return nil, &ProError{http.StatusBadRequest, "unknown_plan", "Choose the monthly or yearly plan."}
+	plan, err := s.quote(ctx, planID)
+	if err != nil {
+		return nil, err
 	}
 	h, err := EnsureHost(ctx, s.users, s.hosts, userID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.refuseIfClosed(ctx, h.ID); err != nil {
 		return nil, err
 	}
 	if err := s.refuseIfAutopay(ctx, h.ID); err != nil {
 		return nil, err
 	}
 	id := uuid.New()
-	order, err := s.payments.CreateOrder(ctx, payment.OrderRequest{AmountCents: plan.PriceCents, Currency: "INR",
+	order, err := s.payments.CreateOrder(ctx, payment.OrderRequest{AmountCents: plan.TotalCents, Currency: "INR",
 		ReceiptID: "pro_" + strings.ReplaceAll(id.String(), "-", ""),
 		Notes:     map[string]string{"pro_payment_id": id.String(), "plan": plan.ID}})
 	if err != nil {
 		return nil, fmt.Errorf("create order: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO host_pro_payments (id, host_id, plan, amount_cents, razorpay_order_id) VALUES ($1, $2, $3, $4, $5)`,
-		id, h.ID, plan.ID, plan.PriceCents, order.OrderID); err != nil {
+		id, h.ID, plan.ID, plan.TotalCents, order.OrderID); err != nil {
 		return nil, err
 	}
-	return &ProOrder{PaymentID: id, KeyID: s.payments.GetKeyID(), OrderID: order.OrderID, AmountCents: plan.PriceCents, Currency: "INR"}, nil
+	return &ProOrder{PaymentID: id, KeyID: s.payments.GetKeyID(), OrderID: order.OrderID, AmountCents: plan.TotalCents, Currency: "INR"}, nil
 }
 
 // Verify checks the checkout signature and starts (or extends) Pro.

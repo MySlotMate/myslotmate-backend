@@ -98,12 +98,15 @@ func (s *ProService) refuseIfAutopay(ctx context.Context, hostID uuid.UUID) erro
 // StartAutopay prepares the renewal for the host to approve. Time already paid
 // for is kept: the first charge is then when it runs out.
 func (s *ProService) StartAutopay(ctx context.Context, userID uuid.UUID, planID string) (*ProAutopayOrder, error) {
-	plan := proPlan(planID)
-	if plan == nil {
-		return nil, &ProError{http.StatusBadRequest, "unknown_plan", "Choose the monthly or yearly plan."}
+	plan, err := s.quote(ctx, planID)
+	if err != nil {
+		return nil, err
 	}
 	h, err := EnsureHost(ctx, s.users, s.hosts, userID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.refuseIfClosed(ctx, h.ID); err != nil {
 		return nil, err
 	}
 	if err := s.refuseIfAutopay(ctx, h.ID); err != nil {
@@ -140,29 +143,29 @@ func (s *ProService) StartAutopay(ctx context.Context, userID uuid.UUID, planID 
 		return nil, fmt.Errorf("create subscription: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO host_pro_autopay (id, host_id, plan, amount_cents, razorpay_subscription_id, starts_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`, id, h.ID, plan.ID, plan.PriceCents, subID, startsAt); err != nil {
+		VALUES ($1, $2, $3, $4, $5, $6)`, id, h.ID, plan.ID, plan.TotalCents, subID, startsAt); err != nil {
 		return nil, err
 	}
-	return &ProAutopayOrder{AutopayID: id, KeyID: s.payments.GetKeyID(), SubscriptionID: subID, AmountCents: plan.PriceCents, StartsAt: startsAt}, nil
+	return &ProAutopayOrder{AutopayID: id, KeyID: s.payments.GetKeyID(), SubscriptionID: subID, AmountCents: plan.TotalCents, StartsAt: startsAt}, nil
 }
 
-// gatewayPlan is Razorpay's plan for our price, made on first use.
+// gatewayPlan is Razorpay's plan for our total with GST, made on first use.
 func (s *ProService) gatewayPlan(ctx context.Context, plan *ProPlan) (string, error) {
 	key := s.payments.GetKeyID()
 	var id string
 	find := func() error {
 		return s.db.QueryRowContext(ctx, `SELECT razorpay_plan_id FROM host_pro_gateway_plans WHERE key_id = $1 AND plan = $2 AND amount_cents = $3`,
-			key, plan.ID, plan.PriceCents).Scan(&id)
+			key, plan.ID, plan.TotalCents).Scan(&id)
 	}
 	err := find()
 	if !errors.Is(err, sql.ErrNoRows) {
 		return id, err
 	}
-	if id, err = s.payments.CreatePlan(ctx, payment.PlanRequest{Period: plan.ID, Name: "Myslotmate Pro, " + plan.ID, AmountCents: plan.PriceCents}); err != nil {
+	if id, err = s.payments.CreatePlan(ctx, payment.PlanRequest{Period: plan.ID, Name: "Myslotmate Pro, " + plan.ID, AmountCents: plan.TotalCents}); err != nil {
 		return "", fmt.Errorf("create plan: %w", err)
 	}
 	if _, err = s.db.ExecContext(ctx, `INSERT INTO host_pro_gateway_plans (key_id, plan, amount_cents, razorpay_plan_id)
-		VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, key, plan.ID, plan.PriceCents, id); err != nil {
+		VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, key, plan.ID, plan.TotalCents, id); err != nil {
 		return "", err
 	}
 	return id, find()

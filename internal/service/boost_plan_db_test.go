@@ -85,6 +85,7 @@ func boostDB(t *testing.T) *boostFixture {
 	}
 	t.Cleanup(func() { db.Close() })
 	f := &boostFixture{db: db, pay: &fakeRazorpay{}}
+	setProSwitch(t, f, `{"mode":"all"}`) // Pro is open unless a test closes it
 	f.userID, f.hostID, f.eventID = f.newHost(t, true)
 	billing := NewBillingService(repository.NewBillingRepository(db), nil).WithDB(db)
 	f.svc = NewBoostService(db, repository.NewEventRepository(db), repository.NewEventPriceTierRepository(db),

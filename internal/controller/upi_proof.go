@@ -21,6 +21,11 @@ func (c *UPIController) UploadProof(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Before reading the file: only the guest who booked may store one.
+	if err := c.upi.CanAddProof(r.Context(), userID, bookingID); err != nil {
+		respondPro(w, err)
+		return
+	}
 	if c.files == nil {
 		RespondError(w, http.StatusServiceUnavailable, "uploads are not available")
 		return

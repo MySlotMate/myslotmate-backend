@@ -224,13 +224,17 @@ func (s *UPIService) checkEvent(ctx context.Context, before, after *models.Event
 		return nil
 	}
 
-	var hasUPI, pro, usedTry bool
+	var hasUPI, pro, usedTry, open bool
 	if err := s.db.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM host_upi WHERE host_id = $1),
 		host_pro_active($1),
-		EXISTS (SELECT 1 FROM events WHERE host_id = $1 AND id <> $2 AND payment_mode = 'upi' AND NOT is_free)`,
-		after.HostID, after.ID).Scan(&hasUPI, &pro, &usedTry); err != nil {
+		EXISTS (SELECT 1 FROM events WHERE host_id = $1 AND id <> $2 AND payment_mode = 'upi' AND NOT is_free),
+		`+proOpenSQL,
+		after.HostID, after.ID).Scan(&hasUPI, &pro, &usedTry, &open); err != nil {
 		return err
+	}
+	if !open && !pro {
+		return upiErr(http.StatusForbidden, "upi_not_open", "Direct UPI payments aren't open to you yet.")
 	}
 	if !hasUPI {
 		return upiErr(http.StatusConflict, "upi_not_set_up", "Add your UPI ID first.")

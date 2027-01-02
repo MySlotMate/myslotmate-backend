@@ -15,17 +15,33 @@ const UPIProofFolder = "hosts/government-ids/upi-proofs/"
 
 var errNoProof = &ProError{http.StatusNotFound, "no_screenshot", "There is no screenshot for this payment."}
 
+// proofOpen: the guest's own booking ($1, $2), while its payment can still be
+// claimed or is waiting for the host.
+const proofOpen = `p.booking_id = $1 AND b.user_id = $2 AND p.status IN ('waiting', 'claimed', 'not_received', 'expired')`
+
+var errProofClosed = &ProError{http.StatusNotFound, "not_found", "No payment to add a screenshot to."}
+
+// CanAddProof refuses anyone SetProof would, so nothing is stored for them.
+func (s *UPIService) CanAddProof(ctx context.Context, guestID, bookingID uuid.UUID) error {
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM upi_payments p JOIN bookings b ON b.id = p.booking_id
+		WHERE `+proofOpen+`)`, bookingID, guestID).Scan(&ok)
+	if err == nil && !ok {
+		return errProofClosed
+	}
+	return err
+}
+
 // SetProof records the screenshot the guest uploaded for their own booking,
 // while the payment can still be claimed or is waiting for the host.
 func (s *UPIService) SetProof(ctx context.Context, guestID, bookingID uuid.UUID, key string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE upi_payments p SET proof_key = $3, updated_at = now() FROM bookings b
-		WHERE b.id = p.booking_id AND p.booking_id = $1 AND b.user_id = $2
-		AND p.status IN ('waiting', 'claimed', 'not_received', 'expired')`, bookingID, guestID, key)
+		WHERE b.id = p.booking_id AND `+proofOpen, bookingID, guestID, key)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return errors.Join(err, &ProError{http.StatusNotFound, "not_found", "No payment to add a screenshot to."})
+		return errors.Join(err, errProofClosed)
 	}
 	return nil
 }

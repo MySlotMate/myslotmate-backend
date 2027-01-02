@@ -318,7 +318,14 @@ func TestUPIProof(t *testing.T) {
 	guest := f.guest()
 	b := f.mustHold(guest, 1)
 	u := NewUPIService(f.db, nil, nil, nil, "")
-	if err := u.SetProof(ctx, f.guest(), b.ID, "upi-proofs/x"); err == nil {
+	stranger := f.guest()
+	if err := u.CanAddProof(ctx, stranger, b.ID); proCode(err) != "not_found" {
+		t.Fatalf("another user may store a screenshot: %v", err)
+	}
+	if err := u.CanAddProof(ctx, guest, b.ID); err != nil {
+		t.Fatalf("the guest may not store a screenshot: %v", err)
+	}
+	if err := u.SetProof(ctx, stranger, b.ID, "upi-proofs/x"); err == nil {
 		t.Fatal("another user added a screenshot")
 	}
 	if err := u.SetProof(ctx, guest, b.ID, "upi-proofs/x"); err != nil {

@@ -35,7 +35,7 @@ func TestProCheckoutUnlocksOnceAndExtends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.AmountCents != 19900 {
+	if o.AmountCents != 23482 { // ₹199 + 18% GST
 		t.Fatalf("monthly amount %d", o.AmountCents)
 	}
 	if err := s.Require(ctx, f.hostID, ProCodes); err == nil {
@@ -62,7 +62,7 @@ func TestProCheckoutUnlocksOnceAndExtends(t *testing.T) {
 	}
 	first := *st.ActiveUntil
 	// The webhook for the same payment adds nothing.
-	if found, err := s.HandleGatewayPayment(ctx, o.OrderID, good.PaymentID, 19900); !found || err != nil {
+	if found, err := s.HandleGatewayPayment(ctx, o.OrderID, good.PaymentID, 23482); !found || err != nil {
 		t.Fatalf("webhook: %v %v", found, err)
 	}
 	if st, _ = s.Status(ctx, f.userID); !st.ActiveUntil.Equal(first) {

@@ -389,6 +389,11 @@ func main() {
 	docStore := rag.NewDocumentStore(dbConn)
 	ragDocCtrl := controller.NewRAGDocumentController(docStore)
 
+	var teamEmail func(ctx context.Context, to, subject, htmlBody string) error
+	if notifService != nil {
+		teamEmail = notifService.SendCustomEmail
+	}
+
 	router := server.NewRouter(
 		fbApp,
 		socketService,
@@ -421,6 +426,7 @@ func main() {
 		promoterController,
 		proController,
 		controller.NewUPIController(upiService, bookingService, proController, cfg.AdminEmail).WithFiles(uploadService),
+		controller.NewHostEnquiryController(repository.NewHostEnquiryRepository(dbConn), fbApp.Auth, cfg.AdminEmail, cfg.AdminAuth.JWTSecret, teamEmail),
 	)
 
 	srv := &http.Server{

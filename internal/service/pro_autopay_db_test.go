@@ -29,7 +29,7 @@ func TestProAutopay(t *testing.T) {
 		t.Helper()
 		ev := ProAutopayEvent{Event: name, SubscriptionID: sub, At: at, ChargeAt: at.AddDate(0, 1, 0), PaidCount: cycle}
 		if pay != "" {
-			ev.PaymentID, ev.OrderID, ev.AmountPaise = pay, "order_"+uuid.NewString()[:12], 19900
+			ev.PaymentID, ev.OrderID, ev.AmountPaise = pay, "order_"+uuid.NewString()[:12], 23482
 		}
 		if handled, err := s.HandleAutopayEvent(ctx, ev); !handled || err != nil {
 			t.Fatalf("%s: handled %v, %v", name, handled, err)

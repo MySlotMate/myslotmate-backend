@@ -26,7 +26,7 @@ import (
 var reservedRootSlugs = map[string]bool{
 	"about": true, "activities": true, "admin": true, "api": true, "become-host": true,
 	"blogs": true, "delete-account": true, "demo": true, "docs": true, "experience": true,
-	"experiences": true, "explore": true, "host": true, "host-dashboard": true,
+	"experiences": true, "explore": true, "for-hosts": true, "host": true, "host-dashboard": true,
 	"host-with-us": true, "hosts": true, "notifications": true, "privacy": true,
 	"profile": true, "saved-experiences": true, "signup": true, "support": true,
 	"wallet": true, "assets": true, "icon": true, "apple-icon": true,

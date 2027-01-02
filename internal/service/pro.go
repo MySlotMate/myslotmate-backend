@@ -16,7 +16,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// Host Pro: a plan any host can buy to unlock co-hosting, codes and offers,
+// Host Pro: a plan any host can buy to unlock co-hosting, coupons and discounts,
 // private events and guest list upload. It is separate from verification:
 // Pro never lets an unapproved host charge guests (see free_host.go).
 //
@@ -34,11 +34,11 @@ type ProPlan struct {
 	Months     int    `json:"months"`
 }
 
-// ProPlans: ₹199 a month, or a year at 10% off, rounded to the rupee. GST is
-// extra.
+// ProPlans: ₹199 a month, or ₹1,999 a year (16% less than 12 months). GST is
+// extra. The website's public pages repeat these in src/lib/pro.ts.
 var ProPlans = []ProPlan{
 	{ID: "monthly", PriceCents: 19900, Months: 1},
-	{ID: "yearly", PriceCents: 214900, Months: 12},
+	{ID: "yearly", PriceCents: 199900, Months: 12},
 }
 
 func proPlan(id string) *ProPlan {
@@ -85,7 +85,7 @@ type ProFeature string
 
 const (
 	ProCoHosting    ProFeature = "Invite co-hosts"
-	ProCodes        ProFeature = "Create codes and offers"
+	ProCodes        ProFeature = "Create coupons and discounts"
 	ProPrivateEvent ProFeature = "Make events private"
 	ProGuestUpload  ProFeature = "Upload a guest list"
 	ProDirectUPI    ProFeature = "Get paid straight to your UPI"
